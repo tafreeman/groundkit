@@ -329,8 +329,8 @@ class SQLiteMetadataStore:
                 otherwise resolves to a database path outside ``index_dir``,
                 or differs only in letter case from a collection already in
                 ``index_dir`` (see :func:`collection_store_exists`).
-            StorageError: The directory cannot be created, the database file
-                cannot be opened, or the schema cannot be applied (e.g. a
+            StorageError: The directory cannot be created or listed, the
+                database file cannot be opened, or the schema cannot be applied (e.g. a
                 corrupted file or a path occupied by something other than a
                 regular SQLite file).
         """
@@ -1380,6 +1380,9 @@ def collection_store_exists(index_dir: Path, collection: str) -> bool:
             a ``.sqlite3``/``.lance`` entry whose stem equals ``collection``
             under ``casefold()`` but not exactly, and no exact-spelling store
             exists.
+        StorageError: ``index_dir`` exists but cannot be listed. A missing
+            directory, or a path that is not a directory, is not an error: it
+            is "no such store".
     """
     validate_collection_name(collection)
     try:
@@ -1389,6 +1392,14 @@ def collection_store_exists(index_dir: Path, collection: str) -> bool:
         return False
     except NotADirectoryError:
         return False
+    except OSError as exc:
+        # Not "no such store": a directory that exists but cannot be listed
+        # (permissions, I/O error) may hold the very collection being asked
+        # about. Answering False would let a caller create over data it cannot
+        # see, and a bare OSError escapes the CLI's GroundkitError handler.
+        raise StorageError(
+            f"cannot read index directory {index_dir}: {exc.strerror or exc}"
+        ) from exc
     exact = f"{collection}.sqlite3"
     if any(name == exact and is_file for name, is_file in names):
         return True

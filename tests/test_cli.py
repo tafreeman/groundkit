@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -116,6 +118,40 @@ def test_read_of_missing_index_dir_fails_and_creates_nothing(
     assert str(idx) in err
     assert "grk ingest" in err
     assert not idx.exists()
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+def test_read_of_an_unlistable_index_dir_is_an_error_not_a_traceback(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An index dir that cannot be listed exits 1 with ``error:`` (P2 review finding).
+
+    ``collection_store_exists`` lists the directory, and the CLI calls it
+    outside ``SQLiteMetadataStore.open``'s ``OSError`` -> ``StorageError``
+    conversion, so a ``PermissionError`` used to escape ``main()`` as a raw
+    traceback. Simulated by patching ``os.scandir`` for this one path: chmod
+    cannot deny root, which is what CI and containers run as.
+    """
+    idx = tmp_path / "idx"
+    idx.mkdir()
+    real_scandir = os.scandir
+
+    def _deny(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == idx:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr("groundkit.index.metadata.os.scandir", _deny)
+
+    assert main([command, "x", "--index-dir", str(idx), "--collection", "docs"]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert str(idx) in err
+    assert "Permission denied" in err
+    assert _tree(idx) == []
 
 
 @pytest.mark.parametrize("command", ["search", "answer"])

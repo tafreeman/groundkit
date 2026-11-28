@@ -7,9 +7,12 @@ Async methods are driven with ``asyncio.run()`` inside sync test functions
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,6 +23,7 @@ from groundkit.index.metadata import (
     BUSY_TIMEOUT_MS,
     SCHEMA_VERSION,
     SQLiteMetadataStore,
+    collection_store_exists,
     is_groundkit_store,
 )
 from groundkit.index.protocols import MetadataStoreProtocol
@@ -1541,3 +1545,52 @@ def test_open_refuses_a_case_alias_of_a_lance_only_entry(tmp_path: Path) -> None
     with pytest.raises(ConfigurationError, match="differs only in letter case"):
         asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
     assert not (tmp_path / "alpha.sqlite3").exists()
+
+
+def _deny_listing(monkeypatch: pytest.MonkeyPatch, index_dir: Path) -> None:
+    """Make listing ``index_dir`` raise ``PermissionError``, as an unreadable dir does.
+
+    Patched rather than chmod'd because root, which CI and containers run as,
+    ignores permission bits.
+    """
+    real_scandir = os.scandir
+
+    def _deny(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == index_dir:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr("groundkit.index.metadata.os.scandir", _deny)
+
+
+def test_collection_store_exists_reports_an_unlistable_dir_as_storage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index dir that cannot be listed is a ``StorageError``, never a bare ``OSError``.
+
+    "Absent" and "unreadable" are different answers: a missing dir is simply
+    "no such store" (``False``), but silently answering ``False`` for an
+    unreadable one would let a caller create over data it cannot see.
+    """
+    _deny_listing(monkeypatch, tmp_path)
+    with pytest.raises(StorageError, match="cannot read index directory") as excinfo:
+        collection_store_exists(tmp_path, "alpha")
+    assert str(tmp_path) in str(excinfo.value)
+    assert "Permission denied" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, PermissionError)
+
+
+def test_collection_store_exists_still_treats_a_missing_dir_as_no_store(tmp_path: Path) -> None:
+    assert collection_store_exists(tmp_path / "absent", "alpha") is False
+    (tmp_path / "afile").write_text("x", encoding="utf-8")
+    assert collection_store_exists(tmp_path / "afile", "alpha") is False
+
+
+def test_open_reports_an_unlistable_dir_as_storage_error_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deny_listing(monkeypatch, tmp_path)
+    with pytest.raises(StorageError, match="cannot read index directory"):
+        asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
+    monkeypatch.undo()
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
