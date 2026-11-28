@@ -27,13 +27,13 @@ isn't there, or pointing at a source that doesn't actually say what it
 claims. Most "chat with your docs" tools give you no way to catch that,
 short of reading the source yourself every time.
 
-groundkit is built around a stricter guarantee: every answer points at the
-exact passage it came from — a **citation**, meaning the precise range of
-characters in one source file — and that citation is *checked*, not just
-asserted. groundkit re-reads the source file and confirms the cited text is
-actually there before it hands back a result. Making a pointer that exact
-means splitting every document into small passages first (**chunks**), so a
-citation can name one paragraph instead of an entire file.
+groundkit returns retrieved passages with **citations**: source identifiers and
+precise character offsets. Search returns indexed text without re-reading the
+source on every hit. Before relying on a passage, use `fetch_chunk` or
+`verify_citation` to compare it with the source and detect drift. Splitting
+documents into small passages (**chunks**) lets a citation identify a specific
+span. Citation verification checks the passage, not whether a generated answer
+is supported by it. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) for details.
 
 **Who this is for:** engineers and teams building something that has to
 answer questions from a specific, known set of documents — internal docs, a
