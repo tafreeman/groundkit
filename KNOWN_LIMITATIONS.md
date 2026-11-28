@@ -420,6 +420,38 @@ per SPEC.md §9:
   a second attempt. The timeout was previously inherited, unnamed, from
   `sqlite3.connect`'s `timeout=5.0` default; setting it here changes no
   behaviour and makes the value this module's rather than the stdlib's.
+- **Two first-time opens of case-only-different collection names can both pass
+  the case-alias guard.** `collection_store_exists` lists `index_dir`, and
+  `SQLiteMetadataStore.open` creates the store file afterwards; nothing reserves
+  the spelling in between. Two ingests that create `Alpha` and `alpha` in the
+  same instant can both scan an empty directory and both proceed, so the
+  "refused on every filesystem" guarantee (GK1-01) does not hold for that
+  interleaving. On a case-sensitive filesystem the directory ends with both
+  `Alpha.sqlite3` and `alpha.sqlite3`, which collide when it is next opened on
+  a case-insensitive one; on a case-insensitive filesystem the second open is
+  expected to land on the first's store, the cross-collection leak the guard
+  exists to prevent. The sequential case (`alpha` after `Alpha` exists) is
+  refused, and pinned by
+  `tests/test_metadata_store.py::test_open_refuses_a_case_only_alias_and_creates_nothing`.
+  Left open deliberately: closing it needs an atomic name reservation (an
+  exclusive create followed by a rescan, or an index-directory lock), which
+  changes how `open()` decides that a file is new and is its own decision. The
+  trigger is a deployment that ingests into one index directory from several
+  processes at once.
+
+  **Status: partly validated. Test and validate before relying on this entry
+  or closing it.** Validated, on Linux (case-sensitive): with both opens held
+  between the scan and the create, both succeed and both files exist
+  (`tests/test_metadata_store.py::test_concurrent_first_opens_of_case_only_names_admit_only_one`,
+  a strict `xfail` that fails the suite when the race is fixed, so it cannot be
+  forgotten); with two threads released together, 174 of 300 trials opened both
+  spellings (a tight-loop worst case, not a rate for real use); and the test
+  passes once scan and create are serialised, so it is satisfiable. **Not
+  validated:** the shared-store outcome on a real case-insensitive filesystem.
+  CI runs `ubuntu-latest` only, and a casefolded filesystem could not be
+  mounted where this was measured, so that half of the claim is reasoned from
+  the code, not observed. Any fix must remove the `xfail` marker and be run on
+  macOS or Windows before this entry is closed.
 - A UTF-8 BOM is not stripped at load (`utf-8`, not `utf-8-sig`), so a
   leading byte-order-mark character (U+FEFF) appears in the first chunk's
   content and in citations resolved from it. Cosmetic — offsets stay

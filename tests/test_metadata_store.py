@@ -7,9 +7,13 @@ Async methods are driven with ``asyncio.run()`` inside sync test functions
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
+import os
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,9 +24,11 @@ from groundkit.index.metadata import (
     BUSY_TIMEOUT_MS,
     SCHEMA_VERSION,
     SQLiteMetadataStore,
+    collection_store_exists,
     is_groundkit_store,
 )
 from groundkit.index.protocols import MetadataStoreProtocol
+from groundkit.utils.path_safety import ensure_within_base
 from test_protocol_conformance import assert_signature_parity
 
 
@@ -1514,3 +1520,137 @@ def test_busy_timeout_is_this_module_s_value_not_the_connect_default(
             await store.close()
 
     asyncio.run(run())
+
+
+def test_open_refuses_a_case_only_alias_and_creates_nothing(tmp_path: Path) -> None:
+    """``Alpha`` then ``alpha``: refused on every filesystem, second spelling creates nothing."""
+
+    async def scenario() -> None:
+        first = await SQLiteMetadataStore.open(tmp_path, "Alpha")
+        await first.close()
+        before = sorted(p.name for p in tmp_path.iterdir())
+        with pytest.raises(ConfigurationError, match=r"'alpha'.*'Alpha'"):
+            await SQLiteMetadataStore.open(tmp_path, "alpha")
+        assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+        # Same spelling reopens; a distinct name coexists.
+        again = await SQLiteMetadataStore.open(tmp_path, "Alpha")
+        await again.close()
+        other = await SQLiteMetadataStore.open(tmp_path, "beta")
+        await other.close()
+
+    asyncio.run(scenario())
+
+
+def test_open_refuses_a_case_alias_of_a_lance_only_entry(tmp_path: Path) -> None:
+    (tmp_path / "Alpha.lance").mkdir()
+    with pytest.raises(ConfigurationError, match="differs only in letter case"):
+        asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
+    assert not (tmp_path / "alpha.sqlite3").exists()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "KNOWN_LIMITATIONS.md: two first-time opens of case-only-different "
+        "names can both pass the alias scan before either creates a store"
+    ),
+)
+def test_concurrent_first_opens_of_case_only_names_admit_only_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins the check-then-create window (review finding, GK1-01 follow-up).
+
+    ``collection_store_exists`` lists ``index_dir``; the store file is created
+    afterwards, and nothing reserves the spelling in between. Both opens are
+    held at ``ensure_within_base`` -- after the scan, before any file exists --
+    so the interleaving is deterministic rather than a stress run. Both then
+    succeed and the directory holds ``Alpha.sqlite3`` *and* ``alpha.sqlite3``,
+    which collide on a case-insensitive filesystem.
+
+    ``strict=True``: when the race is closed this test XPASSes and fails the
+    suite, which is the cue to drop the marker and the KNOWN_LIMITATIONS entry.
+    The fix also needs a run on a real case-insensitive filesystem; this suite
+    runs only on case-sensitive Linux, where the symptom is two coexisting
+    stores rather than one shared store.
+    """
+    in_the_gap = threading.Barrier(2, timeout=5)
+
+    def _held(*args: Any, **kwargs: Any) -> Any:
+        # BrokenBarrierError: the other open was refused before reaching the gap.
+        with contextlib.suppress(threading.BrokenBarrierError):
+            in_the_gap.wait()
+        return ensure_within_base(*args, **kwargs)
+
+    monkeypatch.setattr("groundkit.index.metadata.ensure_within_base", _held)
+    outcomes: dict[str, str] = {}
+
+    def _open(name: str) -> None:
+        async def _run() -> None:
+            store = await SQLiteMetadataStore.open(tmp_path, name)
+            await store.close()
+
+        try:
+            asyncio.run(_run())
+            outcomes[name] = "opened"
+        except ConfigurationError:
+            outcomes[name] = "refused"
+
+    threads = [threading.Thread(target=_open, args=(n,)) for n in ("Alpha", "alpha")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(outcomes.values()) == ["opened", "refused"], outcomes
+    stores = sorted(p.name for p in tmp_path.glob("*.sqlite3"))
+    assert len(stores) == 1, stores
+
+
+def _deny_listing(monkeypatch: pytest.MonkeyPatch, index_dir: Path) -> None:
+    """Make listing ``index_dir`` raise ``PermissionError``, as an unreadable dir does.
+
+    Patched rather than chmod'd because root, which CI and containers run as,
+    ignores permission bits.
+    """
+    real_scandir = os.scandir
+
+    def _deny(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == index_dir:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr("groundkit.index.metadata.os.scandir", _deny)
+
+
+def test_collection_store_exists_reports_an_unlistable_dir_as_storage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index dir that cannot be listed is a ``StorageError``, never a bare ``OSError``.
+
+    "Absent" and "unreadable" are different answers: a missing dir is simply
+    "no such store" (``False``), but silently answering ``False`` for an
+    unreadable one would let a caller create over data it cannot see.
+    """
+    _deny_listing(monkeypatch, tmp_path)
+    with pytest.raises(StorageError, match="cannot read index directory") as excinfo:
+        collection_store_exists(tmp_path, "alpha")
+    assert str(tmp_path) in str(excinfo.value)
+    assert "Permission denied" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, PermissionError)
+
+
+def test_collection_store_exists_still_treats_a_missing_dir_as_no_store(tmp_path: Path) -> None:
+    assert collection_store_exists(tmp_path / "absent", "alpha") is False
+    (tmp_path / "afile").write_text("x", encoding="utf-8")
+    assert collection_store_exists(tmp_path / "afile", "alpha") is False
+
+
+def test_open_reports_an_unlistable_dir_as_storage_error_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deny_listing(monkeypatch, tmp_path)
+    with pytest.raises(StorageError, match="cannot read index directory"):
+        asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
+    monkeypatch.undo()
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
