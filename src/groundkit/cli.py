@@ -81,6 +81,7 @@ from groundkit.evals.echo import (
     run_echo_check,
     write_echo_report,
 )
+from groundkit.evals.golden import default_corpus_dir, default_judgments
 from groundkit.evals.runner import MIN_EVAL_TOP_K, run_eval, write_report
 from groundkit.evals.schema import EvalReport, SynthesisReport
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
@@ -317,10 +318,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "eval", help="Run the BM25-baseline retrieval eval against a golden corpus."
     )
     eval_parser.add_argument(
-        "--corpus-dir", default="evals/corpus", help="Golden corpus directory."
+        "--corpus-dir",
+        default=None,
+        help=(
+            "Golden corpus directory. Defaults to evals/corpus in the current "
+            "directory, else the copy shipped with the package."
+        ),
     )
     eval_parser.add_argument(
-        "--judgments", default="evals/judgments.jsonl", help="Judgments JSONL file."
+        "--judgments",
+        default=None,
+        help=(
+            "Judgments JSONL file. Defaults to evals/judgments.jsonl in the current "
+            "directory, else the copy shipped with the package."
+        ),
     )
     eval_parser.add_argument(
         "--output",
@@ -1061,7 +1072,8 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
             "synthesized answer for the judge to evaluate"
         )
 
-    judgments_path = Path(args.judgments)
+    judgments_path = Path(args.judgments) if args.judgments else default_judgments()
+    corpus_dir = Path(args.corpus_dir) if args.corpus_dir else default_corpus_dir()
     if not judgments_path.is_file():
         # groundkit.evals.corpus.load_judgments reads this path unguarded, so a
         # missing file must be caught here to fail closed with an EvalError
@@ -1093,7 +1105,7 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
         # can narrow `chat` from `ChatProtocol | None` without an assert.
         judge = FaithfulnessJudge(chat) if args.judge and chat is not None else None
         report = await run_eval(
-            Path(args.corpus_dir),
+            corpus_dir,
             judgments_path,
             top_k=args.top_k,
             embedder=embedder,
