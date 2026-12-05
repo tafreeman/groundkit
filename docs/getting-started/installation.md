@@ -31,6 +31,10 @@ the `main` branch but is not in a PyPI release yet. Until the next release:
 
 A clone (see [From a clone](#from-a-clone)) also runs `main` and has the fix.
 
+All three report version `0.2.1` (`grk --version`), so the version number does
+not tell you whether you have the fix. If you are not sure, pass an absolute
+`--index-dir`; it works on every install.
+
 ## From PyPI
 
 ```bash

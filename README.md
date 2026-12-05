@@ -107,6 +107,10 @@ one:
   python -m pip install groundkit
   ```
 
+Both installs report version `0.2.1` (`grk --version`), so the version number
+does not tell you whether you have the fix. If you are not sure, pass an
+absolute `--index-dir`; it works on both.
+
 To work on groundkit itself, clone it and use [uv](https://docs.astral.sh/uv/)
 (a Python package manager). Then put `uv run` in front of each `grk` command.
 
@@ -171,8 +175,10 @@ Run `grk <command> --help` to see every flag.
 | `grk serve --base-dir DIR` | Start the REST API and MCP-over-HTTP server on `127.0.0.1:8765`. |
 | `grk serve-mcp --base-dir DIR` | Start the MCP server over stdio, for Claude Desktop or Claude Code. |
 
-Most commands share `--index-dir` (default `.groundkit`) and `--collection`
-(default `default`).
+`ingest`, `search` and `answer` take `--index-dir` (default `.groundkit`) and
+`--collection` (default `default`). `serve` and `serve-mcp` take `--index-dir`
+only: the caller names the collection in each request. `eval` takes neither,
+because it builds its own index from the test documents.
 
 ### Choosing a search mode
 
