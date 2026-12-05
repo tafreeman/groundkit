@@ -60,6 +60,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # compose stack's collector is what it exports to (ADR-0022 decision 2,
 # docker-compose.yml).
 COPY src ./src
+# The wheel force-includes the golden eval set (pyproject.toml) so `grk eval`
+# works from an installed package; the build needs it in the context.
+COPY evals/corpus ./evals/corpus
+COPY evals/judgments.jsonl ./evals/judgments.jsonl
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable --extra dense --extra otel
 
