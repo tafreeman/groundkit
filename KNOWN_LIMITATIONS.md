@@ -1,8 +1,37 @@
 # Known limitations
 
-Honest and current, per repo policy. Updated with each phase.
+This file lists what groundkit does not do, does only partly, or does with a
+known defect. Repo policy is that it stays honest and current. It describes the
+`main` branch. The latest PyPI release is 0.2.1 (2026-09-23); all seven build
+phases in SPEC.md §9 are done.
 
-## Current state (Phases 3–5: hybrid retrieval, service surface, LLM boundary)
+## Read this first
+
+The limits most users will hit:
+
+- **0.2.1 only: the default relative `--index-dir` crashes.** With 0.2.1 from
+  PyPI, leaving `--index-dir` at `.groundkit` makes every command after the
+  first fail with `ValueError: relative path can't be expressed as a file
+  URI`. `main` fixes it (see `CHANGELOG.md`, Unreleased). Until the next
+  release, install from source or pass an absolute `--index-dir`.
+- **`grk ingest` cannot read local `.pdf` or `.html` files.** The extractors
+  exist; the ingest-side loaders do not. See "Loaders workstream" below.
+- **`search` results are not re-checked against their sources.** `fetch_chunk`
+  and `verify_citation` are the steps that check. See the `search` item below.
+- **Hybrid search cannot return "nothing found",** and dense search does not as
+  configured. BM25 can.
+- **Turning on `--dense` does not backfill an existing collection.** Start a
+  fresh collection, or delete and re-ingest.
+- **A chunker change does not re-chunk an existing collection.** Delete and
+  re-ingest to pick it up.
+- **The service has no authentication and no write operations.** The
+  `127.0.0.1` bind is its only access control.
+- **The faithfulness judge is advisory and uncalibrated.**
+
+The sections below give the full detail, grouped by the build phase that
+introduced each item. Items marked FIXED are kept as a record.
+
+## Retrieval, service surface and LLM boundary (Phases 3 to 5)
 
 Hybrid retrieval works end-to-end locally, behind opt-in flags: `grk
 ingest --dense` embeds each chunk into a LanceDB vector store alongside the
@@ -14,8 +43,7 @@ reports each stage's signed delta against the BM25 baseline. Everything
 remains offline with no cloud credentials by default: no flag is required,
 and `grk search` defaults to, and stays on, BM25 (Q1,
 `docs/specs/phase-3-hybrid-retrieval.md`) — dense and hybrid are reachable
-to opt into, not yet the default. Not yet built, arriving in their phases
-per SPEC.md §9:
+to opt into, not the default. Caveats that still apply:
 
 - **The dense and fusion quality delta has been measured once, locally, and
   is not yet a standing CI result.** `grk eval --dense` emits `bm25` →
@@ -1345,8 +1373,9 @@ was executed.
 
 ## Deliberately out of scope for v1 (will not be built)
 
-- Multi-tenant auth — single-operator service; the shared-secret header on
-  mutating routes is not a tenancy model.
+- Multi-tenant auth — single-operator service. The service has no
+  authentication and no mutating routes (see "No authentication" and "No
+  mutating operation over either transport" above).
 - Distributed indexing — one node, file-based index.
 - Fine-tuning of embedding or rerank models.
 - Agent loops — this is a retrieval service, not an agent runtime.
