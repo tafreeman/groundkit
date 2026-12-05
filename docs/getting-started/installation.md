@@ -12,6 +12,29 @@ running.
 groundkit targets Python 3.11+ and uses [uv](https://docs.astral.sh/uv/) — a
 Python package and environment manager — for environments and locking.
 
+## Which install gets which fixes
+
+The current PyPI release is 0.2.1. It has one defect that matters on first
+use: if you leave `--index-dir` at its default (the relative path
+`.groundkit`), every command after the first fails with
+`ValueError: relative path can't be expressed as a file URI`. The fix is on
+the `main` branch but is not in a PyPI release yet. Until the next release:
+
+- install from source to get the fix:
+
+    ```bash
+    pip install "git+https://github.com/tafreeman/groundkit.git"
+    ```
+
+- or install 0.2.1 from PyPI (below) and always pass an absolute
+  `--index-dir`, as the [Quickstart](quickstart.md) does.
+
+A clone (see [From a clone](#from-a-clone)) also runs `main` and has the fix.
+
+All three report version `0.2.1` (`grk --version`), so the version number does
+not tell you whether you have the fix. If you are not sure, pass an absolute
+`--index-dir`; it works on every install.
+
 ## From PyPI
 
 ```bash
@@ -73,6 +96,15 @@ does not yet read `.pdf` or `.html` files directly, see
 such a document has been extracted by some other path — see
 [Extracted and remote source loaders](../specs/loaders-extracted-and-remote-sources.md))
 are documented where they're used.
+
+Each extra installs the same way. From PyPI or source, name it in brackets,
+for example `pip install "groundkit[dense]"`. From a clone, use
+`uv sync --extra <name>`.
+
+One more extra matters for URL ingest: a web page that returns HTML needs the
+`html` extra (`pip install "groundkit[html]"`) to be ingested, because its tags
+are stripped by the same extractor. Without it, `grk ingest <url>` refuses an
+HTML response with an error. Plain-text responses need no extra.
 
 === "Dense retrieval"
 
@@ -152,5 +184,5 @@ absent from the nav fails the build.
 
 ## Next
 
-With the base install in place, [Quickstart](quickstart.md) takes you from a
-clone to a working search in three commands.
+With the base install in place, [Quickstart](quickstart.md) takes you from an
+empty folder to a working search, and shows how to check a citation.

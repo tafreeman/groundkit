@@ -1,9 +1,8 @@
 # groundkit
 
-This repository owns the public GroundKit retrieval service and its REST/MCP APIs.
-A separate private offline evaluation testbed is used for retrieval research; it
-is not a replacement release of this service. Keep their virtual environments
-separate while both use the `groundkit` import name.
+groundkit is a search tool for your own documents that you run on your own
+machine. Every result comes with a **citation**: the source file (or URL) and
+the exact character range the text came from, so you can check it.
 
 <!-- Badges are live endpoints only, never hand-written values (SPEC.md §2:
      "Real data only ... numbers come from generated eval artifacts or dynamic
@@ -19,253 +18,354 @@ separate while both use the `groundkit` import name.
 [![Python versions](https://img.shields.io/pypi/pyversions/groundkit)](https://pypi.org/project/groundkit/)
 [![License](https://img.shields.io/github/license/tafreeman/groundkit)](LICENSE)
 
-## The problem
+**Full documentation:** <https://tafreeman.github.io/groundkit/>
 
-Ask a tool to answer questions from your documents, and it can sound
-completely confident while still being wrong — inventing a detail that
-isn't there, or pointing at a source that doesn't actually say what it
-claims. Most "chat with your docs" tools give you no way to catch that,
-short of reading the source yourself every time.
+## Why it exists
 
-groundkit returns retrieved passages with **citations**: source identifiers and
-precise character offsets. Search returns indexed text without re-reading the
-source on every hit. Before relying on a passage, use `fetch_chunk` or
-`verify_citation` to compare it with the source and detect drift. Splitting
-documents into small passages (**chunks**) lets a citation identify a specific
-span. Citation verification checks the passage, not whether a generated answer
-is supported by it. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) for details.
+AI tools that answer questions from your documents can sound sure and still be
+wrong. They may invent a detail, or point at a source that does not say what
+they claim. groundkit handles the first step of the fix: finding the right
+passage and saying exactly where it is, so a person or a program can check it.
 
-**Who this is for:** engineers and teams building something that has to
-answer questions from a specific, known set of documents — internal docs, a
-support knowledge base, a corpus you'd point an AI coding assistant at — and
-need to show where an answer came from, not just claim it. That covers
-point-and-click use through an AI assistant such as Claude Desktop or Claude
-Code, programmatic use via the CLI or as a library, and teams that want a
-measurable way to tell whether a retrieval change actually helped instead of
-eyeballing it.
+groundkit is the search ("retrieval") part only. It does not decide whether an
+AI's answer is true. It gives you passages and a way to confirm that each
+passage still matches its source.
 
-**When not to reach for it:** groundkit is a retrieval engine, a CLI, and a
-server you run yourself — not a hosted product or a chat UI. Today it
-ingests Markdown, plain text, and http(s) URLs; PDF and HTML support exists
-at the library level (extraction, citation re-verification) but isn't wired
-into `grk ingest` yet — see [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
-`groundkit` is on PyPI: `pip install groundkit`, or install from a clone for
-development — see the Quickstart below.
+## Who it is for
 
-**Documentation: <https://tafreeman.github.io/groundkit/>**
+- Engineers who need search over a known set of documents (internal docs, a
+  support knowledge base, a project's docs) and need to show where each result
+  came from.
+- People who want an AI assistant such as Claude Desktop or Claude Code to
+  search their documents through **MCP** (Model Context Protocol, the standard
+  way AI assistants call outside tools).
+- Teams who want to **measure** whether a search change helped, instead of
+  guessing.
 
-## Quickstart
+**When not to use it:** groundkit is a command-line tool, a Python library and
+a server you run yourself. It is not a hosted service and has no chat screen.
+It reads Markdown, plain text and web pages (http/https URLs). It does not yet
+read PDF or HTML files from disk.
+
+## Key terms
+
+| Term | Meaning |
+|---|---|
+| Chunk | A short passage cut from a document. Search results are chunks. |
+| Citation | Where a chunk came from: document ID, chunk ID, source path or URL, and start and end character offsets. |
+| Collection | A named index. The default name is `default`. |
+| BM25 | Keyword search. It ranks chunks by the words they share with your query. The default mode. |
+| Dense search | Search by meaning, using **embeddings** (lists of numbers made by a model). A query for "car" can find "automobile". |
+| Hybrid search | BM25 and dense results merged into one list with **RRF** (reciprocal-rank fusion). |
+| Rerank | An optional second pass where a slower local **cross-encoder** model re-scores the top results. |
+| Eval harness | A fixed set of test questions with known answers, used to score search quality. |
+
+## What it does
+
+- **Ingests** files, folders and http(s) URLs into a local index. Default file
+  types are `.md`, `.markdown` and `.txt`. Re-running ingest skips unchanged
+  files. A fetched URL is saved as a local copy so its citations can be
+  checked later.
+- **Keeps the index on disk** (SQLite for text and metadata, LanceDB for
+  vectors), so it survives restarts.
+- **Searches** in three modes: `bm25` (default), `dense` and `hybrid`.
+- **Returns a citation with every result.**
+- **Checks citations.** `fetch_chunk` (server) and `verify_citation` (Python)
+  re-read the source and compare it with the indexed text.
+- **Answers questions with citations** (`grk answer`). A chat model writes an
+  answer that may cite only the passages that were retrieved.
+- **Serves an MCP server and a REST API**, both read-only, for AI assistants
+  and other programs.
+- **Scores search quality** with an eval harness (`grk eval`). BM25 is the
+  baseline that every other mode is compared against.
+- **Runs locally by default.** No cloud account or API key is needed. Cloud
+  model providers are opt-in.
+
+## Quick start
+
+### 1. Install
+
+You need Python 3.11, 3.12 or 3.13.
+
+**Which install should I use?** The current PyPI release is 0.2.1. In 0.2.1,
+if you leave `--index-dir` at its default (the relative path `.groundkit`),
+every command after the first fails with
+`ValueError: relative path can't be expressed as a file URI`. This is fixed on
+the `main` branch but not yet in a PyPI release. Until the next release, pick
+one:
+
+- **To get the fix,** install from source (the `main` branch):
+
+  ```bash
+  python -m pip install "git+https://github.com/tafreeman/groundkit.git"
+  ```
+
+- **To use the PyPI release (0.2.1),** always pass an absolute `--index-dir`,
+  as the example below does:
+
+  ```bash
+  python -m pip install groundkit
+  ```
+
+Both installs report version `0.2.1` (`grk --version`), so the version number
+does not tell you whether you have the fix. If you are not sure, pass an
+absolute `--index-dir`; it works on both.
+
+To work on groundkit itself, clone it and use [uv](https://docs.astral.sh/uv/)
+(a Python package manager). Then put `uv run` in front of each `grk` command.
 
 ```bash
-python -m pip install groundkit
+git clone https://github.com/tafreeman/groundkit
+cd groundkit
+uv sync
+```
+
+### 2. Index a file and search it
+
+Run these in an empty folder. No model server or credentials are needed.
+
+```bash
 python -c "from pathlib import Path; Path('notes.md').write_text('GroundKit citation offsets identify exact source spans.', encoding='utf-8')"
 grk ingest notes.md --index-dir "$PWD/.groundkit"
-grk search "citation offsets" --index-dir "$PWD/.groundkit" --json
+grk search "citation offsets" --index-dir "$PWD/.groundkit" --json > results.json
 ```
 
-The explicit absolute index path avoids a relative-path issue in GroundKit
-0.2.1. For development from a clone, use `uv sync` and prefix each `grk` command with
-`uv run` instead.
+`grk ingest` splits `notes.md` into chunks and saves them under `.groundkit/`.
+`grk search` returns the matching chunks. With `--json` you get the full
+response, including each result's `content` and `citation`. Without it you get
+a short text listing.
 
-Ingestion is incremental (unchanged files are skipped by content hash), the
-index persists under `.groundkit/` and survives restarts, and every result
-carries a citation — source path plus character offsets — that
-`groundkit.retrieval.verify_citation` can check against the source file.
-No cloud credentials are required for any of this. Full documentation
-(guides, API reference, ADRs): <https://tafreeman.github.io/groundkit/>.
+### 3. Check a citation
 
-## What this is
+Run this from the same folder, with the same Python environment:
 
-Grounded, citation-verifiable hybrid retrieval: a persisted BM25 + dense
-index, a named MCP server, and a retrieval eval harness — fully local by
-default. Term by term:
+```python
+import asyncio
+import json
+from pathlib import Path
 
-- **Hybrid retrieval** — combines two ways of finding relevant text: **BM25**
-  (keyword search — scores a document by the words it literally shares with
-  your query) and **dense embeddings** (matching by meaning rather than
-  exact words, so a query for "car" can find a document that only says
-  "automobile"). The two ranked lists are merged by **reciprocal-rank fusion
-  (RRF)**, and an optional local **cross-encoder rerank** — a slower, more
-  accurate model that re-scores just the top few results — can run as a
-  second pass. All of it runs over an index that survives restarts.
-- **A real MCP server** — **MCP (Model Context Protocol)** is the standard
-  AI assistants such as Claude use to call external tools; groundkit speaks
-  it over stdio + streamable HTTP, exposing `search`, `fetch_chunk`,
-  `list_collections`, `index_status`; installable and connectable from
-  Claude Desktop/Code.
-- **A retrieval eval harness** — a fixed set of test questions with
-  known-correct answers, scored by recall@k, MRR and nDCG@k computed by
-  deterministic, unit-tested code, so a change can be measured instead of
-  guessed at. BM25-only is the baseline every feature must beat (or the
-  report says it didn't). It is not confined to the corpus shipped with it:
-  it scores any corpus and judgment set, `groundkit.evals.beir` adapts a
-  public BEIR benchmark into the format it reads, and
-  `groundkit.evals.significance` puts a confidence interval around a delta
-  rather than leaving it a bare difference between two point estimates.
-- **Local-first** — Ollama embeddings and a file-based index by default; cloud
-  providers are opt-in, and cloud chat egress sits behind a redaction
-  boundary (the embedding boundary deliberately does not — see below).
+from groundkit.contracts import Citation
+from groundkit.retrieval import verify_citation
 
-Deterministic core, LLM at the boundary: no LLM runs in the retrieval path.
-Where text can and cannot leave the process is written down in full —
-[docs/architecture/llm-boundary.md](docs/architecture/llm-boundary.md). The
-redaction pass named above now exists and wraps **cloud chat egress with no
-operator opt-out** ([ADR-0017](docs/adr/ADR-0017-chat-seam-and-redaction-boundary.md));
-that document also records what it does *not* cover — the embedding boundary
-is a deliberate, named exception, so read it before pointing an embedding
-provider at a cloud endpoint.
-
-## Status
-
-> **v0.2.1 released 2026-09-23.** All seven phases are done: `pip install
-> groundkit` works.
-> BM25 retrieval, a persisted index, citation-bearing search, and a
-> retrieval eval harness work end-to-end locally with no cloud credentials —
-> see the Quickstart below. Dense and hybrid (RRF) retrieval work too, opt-in
-> behind `--dense` / `--mode` and requiring a local embedding provider. A
-> local cross-encoder reranker is available behind the optional `rerank`
-> extra and is wired into the eval harness, so it reports a measured delta
-> like every other retrieval feature ([ADR-0012](docs/adr/ADR-0012-rerank-eval-stage-reorders-upstream-stage.md));
-> it is not part of `grk search`.
->
-> The **MCP server and REST API** ship over one runtime (`grk serve`,
-> `grk serve-mcp`), the **LLM boundary** is built — optional query rewrite,
-> cited synthesis that may cite only retrieved spans, a redaction pass on
-> cloud chat egress with no operator opt-out, and an advisory faithfulness
-> judge — and the **IaC** is real and exercised (Dockerfile, compose with an
-> OTel collector and Jaeger, Kubernetes manifests, and a Terraform module
-> that has been applied and destroyed against a live account). OpenTelemetry
-> spans cover ingest, retrieve and synthesize. **Since v0.2.0, groundkit also
-> closes inbound DNS rebinding** via `Host` validation on both the REST and MCP transports
-> ([ADR-0024](docs/adr/ADR-0024-host-header-validation-on-both-transports.md)) —
-> see [SECURITY.md](SECURITY.md#version-scope) for the version-scoped
-> statement.
->
-> **groundkit is on PyPI.** One v1 scope item is deliberately unbuilt and
-> named as such — **PDF/HTML ingestion**, whose extractors and citation
-> re-verification landed but whose ingest-side loader did not (see
-> [SPEC.md](SPEC.md) §4.1). URL ingestion shipped: `grk ingest` fetches an
-> http(s) URL into a verifiable local snapshot, behind the same SSRF guard as
-> cloud-provider endpoints, and refuses a URL carrying a credential in its
-> userinfo or query string rather than storing one. See
-> [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) for everything deliberately
-> out of scope or presently broken — it is honest and current, including
-> about defects. See [CHANGELOG.md](CHANGELOG.md)'s `[0.2.1]` and `[0.2.0]`
-> sections for the full, commit-traceable list of what changed since v0.1.0.
-
-## Eval harness
-
-```bash
-uv run grk eval
+result = json.loads(Path("results.json").read_text(encoding="utf-8"))["results"][0]
+ok = asyncio.run(verify_citation(Citation(**result["citation"]), result["content"], Path.cwd()))
+print(ok)  # True
 ```
 
-Runs the retrieval-quality harness against the committed **golden corpus**
-and **judgment set** — a fixed set of documents (`evals/corpus/`) paired
-with known-correct answers to test questions (`evals/judgments.jsonl`),
-authored per the contract in [evals/README.md](evals/README.md) — and
-writes a full report to `evals/results/latest.json` (gitignored, regenerated
-per run, never committed). Fully offline and credential-free: the harness
-builds a throwaway index over the corpus and scores it with the same
-deterministic BM25 retrieval path `grk search` uses. BM25-only is the
-baseline every later retrieval feature (hybrid, rerank) reports its delta
-against, in the same report.
+`verify_citation` re-reads the source and compares the cited range with the
+text you pass in. It returns `True` if they match and `False` if the text in
+that range has changed. It **raises** `RetrievalError` when it cannot check at
+all: the file is missing or unreadable, the file is now shorter than the cited
+range, or the file is outside the folder you allow (the third argument). For
+a citation from a URL, also pass `snapshot_dir=` (the collection's saved-copy
+folder, `<index-dir>/<collection>.snapshots`), or it raises.
 
-Two things extend that beyond a single corpus and a bare difference, both
-library API rather than CLI verbs:
+## Usage
 
-- `groundkit.evals.beir` adapts a BEIR dataset you already have on disk into
-  the corpus + judgments format the harness reads, so `grk eval`'s
-  `--corpus-dir` / `--judgments` flags score it through the same
-  deterministic path as the golden corpus. It resolves BEIR's document-level
-  relevance into the harness's quote vocabulary rather than pretending BEIR
-  ships span annotations, and treats the dataset as the untrusted
-  third-party download it is. One limit is load-bearing: BEIR ranks
-  documents and `grk eval` ranks chunks, so a score from an adapted set is
-  **not** comparable to a published BEIR number.
-- `groundkit.evals.significance` compares two systems — or two stages of one
-  report — with a paired bootstrap over per-query score deltas. The verdict is
-  the confidence interval, never the p-value; the p-value is an achieved
-  significance level with a finite-sample correction, so it has a floor and is
-  never reported as zero.
+### Commands
 
-Both are documented at
-<https://tafreeman.github.io/groundkit/guides/evals/>.
+Run `grk <command> --help` to see every flag.
 
-## Which retrieval mode should I use?
+| Command | What it does |
+|---|---|
+| `grk ingest PATH` | Add a file, folder or http(s) URL to a collection. `--dense` also stores embeddings. |
+| `grk search "QUERY"` | Search a collection. `--mode bm25\|dense\|hybrid`, `--top-k` (1 to 50, default 5), `--json`. |
+| `grk answer "QUESTION"` | Search, then have a chat model write a cited answer. `--rewrite` rewrites the query first. `--judge` adds an advisory check of the answer. |
+| `grk eval` | Score search quality against a test set. See [Eval harness](#eval-harness). |
+| `grk serve --base-dir DIR` | Start the REST API and MCP-over-HTTP server on `127.0.0.1:8765`. |
+| `grk serve-mcp --base-dir DIR` | Start the MCP server over stdio, for Claude Desktop or Claude Code. |
 
-`grk search` defaults to `--mode bm25`, and that is a deliberate decision
-rather than an unfinished one — see
-[ADR-0007](docs/adr/ADR-0007-default-retrieval-mode.md).
+`ingest`, `search` and `answer` take `--index-dir` (default `.groundkit`) and
+`--collection` (default `default`). `serve` and `serve-mcp` take `--index-dir`
+only: the caller names the collection in each request. `eval` takes neither,
+because it builds its own index from the test documents.
 
-Measured against the golden corpus with a real embedding model, **`--mode
-hybrid` beat the BM25 baseline on every retrieval-quality metric**, with no
-metric regressing. Reproduce it yourself rather than taking that on trust —
-no metric value is written into this README by policy, and the run writes a
-full report:
+### Choosing a search mode
+
+`grk search` uses `bm25` unless you ask for another mode. This is on purpose
+([ADR-0007](docs/adr/ADR-0007-default-retrieval-mode.md)).
+
+- **`bm25`** needs nothing else running. If no chunk shares a word with your
+  query, it returns nothing. That "nothing found" answer is useful.
+- **`hybrid`** scored better than BM25 on the project's test set, but it has
+  two costs. It always returns results, even for a question your documents
+  cannot answer. It also needs a running embedding model and is slower.
+- **`dense`** uses embeddings only.
+
+Use `hybrid` if you have an embedding model and can accept an answer to every
+question. Stay on `bm25` if "nothing found" must be a possible answer.
+
+This README does not list scores. To see them, run the eval from a clone with
+Ollama running:
 
 ```bash
 uv run grk eval --dense --embed-model nomic-embed-text
 ```
 
-### Building a dense index — start a fresh collection
+### Dense and hybrid search: start a fresh collection
 
-**`--mode hybrid` only works against a collection that was ingested with
-`--dense`.** You cannot add the dense path to an existing BM25-only
-collection:
+Dense and hybrid search only work on a collection that was ingested with
+`--dense` from the start. You cannot add vectors to an existing BM25-only
+collection, because ingest skips unchanged files before it embeds them.
+Running `grk ingest --dense` on it later reports `0 vectors written`, and a
+hybrid search fails with an error saying the collection has no
+embedding-identity manifest
+([ADR-0008](docs/adr/ADR-0008-dense-search-requires-a-dense-collection.md)).
 
-```bash
-uv run grk ingest ./docs                       # BM25-only collection
-uv run grk search "your query" --mode hybrid   # error: no embedding-identity manifest
-uv run grk ingest ./docs --dense               # "0 vectors written" — all hash-skipped
-```
-
-Ingestion is incremental by content hash, and that check runs *before*
-embedding — which is what stops unchanged documents being re-embedded on
-every run, and is also why turning `--dense` on later backfills nothing.
-Only documents whose content changes afterwards ever gain vectors, so the
-collection stays permanently vector-less and the second command above
-reports `0 vectors written` rather than fixing anything.
-
-The search **fails loudly** rather than answering ([ADR-0008](docs/adr/ADR-0008-dense-search-requires-a-dense-collection.md)).
-Before that, it returned BM25's ranking stamped `"stage": "fusion"` — lexical
-results labelled as hybrid, with no error — which is the failure mode this
-whole section exists to prevent. `--mode bm25` is unaffected, and a
-dense-paired retriever may still search `bm25`; only the modes that need
-vectors are refused.
-
-Do this instead — a dense collection from the first ingest:
+Do this instead. It needs the `dense` extra and [Ollama](https://ollama.com):
 
 ```bash
-ollama pull nomic-embed-text                       # once; any embedding model works
-uv run grk ingest ./docs --collection dense --dense
-uv run grk search "your query" --collection dense --mode hybrid
+ollama pull nomic-embed-text
+grk ingest ./docs --collection dense --dense
+grk search "your query" --collection dense --mode hybrid
 ```
 
-To convert a collection you already have, delete it and re-ingest: remove
-`.groundkit/<collection>.sqlite3` and `.groundkit/<collection>.lance`, then
-run the `--dense` ingest above. There is no in-place upgrade — see
-[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) for why, and for the inverse
-hazard (a BM25-only ingest over a dense collection orphans its vectors).
+To convert an existing collection, delete `.groundkit/<collection>.sqlite3`
+and `.groundkit/<collection>.lance`, then run the `--dense` ingest again.
 
-### The tradeoff
+### What citation checks do and do not cover
 
-**Hybrid is recommended wherever you have an embedding provider configured
-and can accept two costs**, both of which sit outside those quality metrics:
+- `search` returns the **indexed** text. It does not re-read the source for
+  each result, because that would cost one file read per result.
+- `fetch_chunk` (MCP or REST) re-reads the source and compares it with the
+  indexed chunk. It reports `verified`, `drifted` or `unresolvable`. Call it
+  before you quote a result.
+- `verify_citation` (Python) does the same comparison for one citation.
+- None of these check whether an AI's answer is supported by the passage. They
+  check the passage against its source.
 
-- **It cannot abstain.** BM25 returns nothing when no indexed chunk shares a
-  term with your query. Hybrid always returns its top-k, however irrelevant,
-  because fused scores are rank-derived and no score threshold applies to
-  them (ADR-0005 decision 6). For a question your corpus cannot answer, BM25
-  says nothing and hybrid answers confidently. `--mode dense` *does* honour
-  `score_threshold`, but no defensible default value has been measured yet.
-- **It needs a running embedding provider** (Ollama by default) and costs
-  substantially more latency per query. BM25 needs neither, which is why it
-  remains the default: `grk` works end-to-end with zero cloud credentials
-  and no model server, and the default path is not permitted to break that.
+### Connect Claude (MCP)
 
-If you are indexing content you will ask open-ended questions of and can
-tolerate a confident answer to an unanswerable one, use hybrid. If you need
-"I found nothing" to be a possible answer, stay on BM25.
+Ingest first, because the server never creates a collection. Then point the
+client at `grk serve-mcp`, using absolute paths. Example for Claude Code:
+
+```bash
+claude mcp add groundkit --scope project -- \
+  /absolute/path/to/grk serve-mcp \
+  --index-dir /absolute/path/to/.groundkit \
+  --base-dir /absolute/path/to/docs
+```
+
+`--base-dir` is required. It is the folder every citation must sit inside when
+`fetch_chunk` re-checks it. The MCP server offers four read-only tools:
+`search`, `fetch_chunk`, `list_collections` and `index_status`. The
+[MCP clients guide](docs/guides/mcp-clients.md) has the Claude Desktop setup.
+
+### REST API
+
+`grk serve` offers the same four operations as HTTP endpoints, plus MCP over
+HTTP at `/mcp`:
+
+| Method and path | Operation |
+|---|---|
+| `POST /v1/search` | `search` |
+| `GET /v1/collections/{collection}/chunks/{chunk_id}` | `fetch_chunk` |
+| `GET /v1/collections` | `list_collections` |
+| `GET /v1/collections/{collection}` | `index_status` |
+
+The `main` branch also has `GET /healthz` and `GET /readyz` health checks.
+They are not in 0.2.1.
+
+The server has **no authentication**. It binds to `127.0.0.1` by default and
+refuses any other address unless you pass `--allow-remote-access`. Anyone who
+can reach the port can read your indexed text and file paths. See
+[SECURITY.md](SECURITY.md).
+
+### Eval harness
+
+```bash
+uv run grk eval
+```
+
+Run this from a clone. It scores BM25 search against the test documents in
+`evals/corpus/` and the known answers in `evals/judgments.jsonl`, and writes a
+report to `evals/results/latest.json`. It works offline, with no credentials.
+Scores include recall@k, MRR and nDCG@k (standard measures of how well a
+ranked list puts the right answers near the top).
+
+Optional flags add more stages to the same report, each compared with BM25:
+`--dense` (dense and hybrid), `--rerank` (cross-encoder rerank), and
+`--synthesis` with `--judge` (answer checks that need a chat model). Use
+`--corpus-dir` and `--judgments` to score your own test set.
+
+Two library modules extend the harness:
+
+- `groundkit.evals.beir` converts a BEIR benchmark dataset you already have on
+  disk into the harness format. The scores are **not** comparable to published
+  BEIR numbers, because BEIR ranks whole documents and groundkit ranks chunks.
+- `groundkit.evals.significance` gives a confidence interval for the
+  difference between two runs.
+
+See the [eval guide](docs/guides/evals.md).
+
+## Optional extras
+
+The base install covers BM25 search, the index, citations, the CLI, the MCP
+server and the REST API. Add extras only for what you need:
+
+| Extra | Adds | Needed for |
+|---|---|---|
+| `dense` | LanceDB | `--dense`, `--mode dense`, `--mode hybrid` |
+| `rerank` | sentence-transformers (and torch, a multi-gigabyte install) | `grk eval --rerank`, `grk serve --rerank` |
+| `html` | beautifulsoup4 | Ingesting web pages that return HTML, and re-checking HTML citations |
+| `pdf` | pypdf | Re-checking PDF citations (PDF ingest is not built yet) |
+| `otel` | OpenTelemetry SDK and exporters | Sending traces to a collector |
+
+```bash
+python -m pip install "groundkit[dense,html]"   # in a clone: uv sync --extra dense --extra html
+```
+
+## How it fits with other tools
+
+- **Embedding models:** a local [Ollama](https://ollama.com) server by default
+  (`http://127.0.0.1:11434`, model `nomic-embed-text`). Any OpenAI-compatible
+  endpoint is an opt-in alternative (`--embed-provider openai_compatible`).
+- **Chat models** (for `grk answer` and answer evals): Ollama by default
+  (`llama3.2:3b`), or an OpenAI-compatible endpoint with its API key in the
+  `GROUNDKIT_OPENAI_API_KEY` environment variable.
+- **AI assistants:** Claude Desktop and Claude Code, over MCP.
+- **Deployment:** a Dockerfile, Docker Compose (with an OpenTelemetry
+  collector and Jaeger), Kubernetes manifests and a Terraform module for AWS,
+  all in [`infra/`](infra/README.md). No prebuilt image is published.
+- **Related projects:** groundkit may use
+  [executionkit](https://github.com/tafreeman/executionkit) for LLM calls and
+  can be tested by [agentic-evalkit](https://github.com/tafreeman/agentic-evalkit)
+  over HTTP or MCP. It does not import the internals of either.
+
+### Where your text can leave your machine
+
+With the defaults, nothing leaves your machine. If you choose a cloud chat
+provider, groundkit always runs a redaction pass on what it sends, and you
+cannot turn that off. If you choose a cloud **embedding** provider, your full
+document text and every query go to that provider with **no** redaction. Read
+[the LLM boundary](docs/architecture/llm-boundary.md) before you do that.
+
+## Limitations
+
+The main ones are below. The full, current list is in
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
+
+- `grk ingest` does not read `.pdf` or `.html` files from disk yet.
+- The 0.2.1 PyPI release has the relative `--index-dir` bug described in
+  [Install](#1-install).
+- Hybrid search cannot answer "nothing found".
+- Adding `--dense` to an existing collection does nothing. Start a new one.
+- A change to how documents are split does not re-split an existing
+  collection. Delete and re-ingest it to pick up the change.
+- The server has no authentication and no write operations.
+- `search` results are not re-checked against the source. Use `fetch_chunk`
+  or `verify_citation`.
+- Rerank is available in `grk eval` and `grk serve`, not in `grk search`.
+- The `--judge` check is advisory only. It has not been compared with human
+  ratings.
+
+## Project status
+
+- Latest release: **0.2.1** (2026-09-23). Changes since then are on `main` and
+  listed under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+- All seven planned build phases are done. See [SPEC.md](SPEC.md) section 9.
+- CI runs lint, type checks, tests on Python 3.11 to 3.13, a strict docs build
+  and dependency audits. The CI badge above shows the current result.
 
 ## Development
 
@@ -276,45 +376,41 @@ uv run mypy
 uv run pytest --cov && uv run coverage report
 ```
 
-CI enforces an 80% coverage floor twice, so neither gate can hide the other:
-once on the whole package, and again on the SPEC.md §8 core subset —
-`retrieval/` (retrieval + citation resolution), `ingestion/chunking.py`
-(chunking), `index/bm25.py` (lexical scoring), `index/dense.py` (vector
-scoring), `runtime.py` (collection lifecycle, ADR-0013), and `extraction.py`
-(the re-extraction half of citation verification, ADR-0016). The core subset
-is the literal list in `pyproject.toml`'s `[tool.groundkit.coverage]` table;
-optional providers (e.g. `providers/embeddings.py`) are excluded from it.
-That table argues every entry, and every deliberate omission, one file at a
-time and cost included — `index/dense.py` is a mixed file, and gating it
-wholesale admits inside one file the offsetting the subset exists to prevent.
+CI requires at least 80% test coverage twice: once for the whole package and
+once for the core files listed in `pyproject.toml` under
+`[tool.groundkit.coverage]`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-To build the documentation site:
+To build the docs site:
 
 ```bash
 uv sync --group docs --extra dense
 uv run mkdocs serve            # or: uv run mkdocs build --strict
 ```
 
-CI builds it with `--strict`, which promotes MkDocs warnings to errors: a
-broken relative link, a `#fragment` no heading produces, or a page under
-`docs/` that was never added to the nav all fail the build.
+Note: a separate, private evaluation project also uses the `groundkit` import
+name. It is not a release of this service. If you have both, keep them in
+separate virtual environments.
 
-## Provenance
+## More documentation
 
-groundkit is a standalone successor to the RAG library inside
-[agentic-runtime-platform](https://github.com/tafreeman/agentic-runtime-platform),
-built to close its verified production gaps (persistence, directory-scale
-ingestion, metadata filtering, retrieval-quality evals, service/MCP surface,
-IaC). The per-module promote-vs-rewrite decision is recorded in
-[ADR-0001](docs/adr/ADR-0001-promote-vs-rewrite.md).
+- [Docs site](https://tafreeman.github.io/groundkit/): installation,
+  quickstart, guides and API reference
+- [Retrieval modes guide](docs/guides/retrieval-modes.md)
+- [MCP clients guide](docs/guides/mcp-clients.md)
+- [Deployment guide](docs/guides/deployment.md)
+- [Architecture decision records (ADRs)](docs/adr/index.md)
+- [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), [SECURITY.md](SECURITY.md),
+  [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md)
 
-**Portfolio composition:** groundkit may consume
-[executionkit](https://github.com/tafreeman/executionkit) for LLM call
-patterns at the synthesis boundary, and is gradable by
-[agentic-evalkit](https://github.com/tafreeman/agentic-evalkit) via its
-HTTP/MCP `ExecutionTarget` boundary. It imports the internals of neither
-repo.
+## Background
+
+groundkit replaces the document-search library inside
+[agentic-runtime-platform](https://github.com/tafreeman/agentic-runtime-platform).
+It became its own project to add a saved index, folder-scale ingest, quality
+evals, a server and deployment files.
+[ADR-0001](docs/adr/ADR-0001-promote-vs-rewrite.md) records what was kept and
+what was rewritten.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
