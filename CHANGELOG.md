@@ -11,7 +11,18 @@ it scored.
 
 ## [Unreleased]
 
+Development version `0.2.2.dev0` on `main`, so a source install no longer
+reports the same version as the PyPI `0.2.1` release that has the
+relative-`--index-dir` crash. Nothing is published under this version.
+
 ### Added
+
+- `grk eval` works after `pip install groundkit`, not only from a clone. The
+  wheel now ships the golden corpus and judgments under `groundkit/_golden/`
+  (hatch `force-include` from `evals/`, which stays the source of truth). With
+  no `--corpus-dir` / `--judgments`, the command uses `evals/...` in the current
+  directory if present, else the packaged copy, else the source tree of an
+  editable install. Explicit flags still win.
 
 - `GET /healthz` (static liveness) and `GET /readyz` (one `stat` of the index
   directory, `503` when it is not a directory) on the service API. Read-only,

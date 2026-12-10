@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "groundkit"
-version = "0.2.1"
+version = "0.2.2.dev0"
 description = "Grounded, citation-verifiable hybrid retrieval: persisted BM25 + dense index, MCP server, and a retrieval eval harness. Local-first."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -157,6 +157,13 @@ docs = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/groundkit"]
+
+# Ship the golden corpus and judgments inside the wheel so `grk eval` works
+# after `pip install groundkit`, not only from a clone. The repo copies under
+# evals/ stay the source of truth; groundkit.evals.golden picks the path.
+[tool.hatch.build.targets.wheel.force-include]
+"evals/corpus" = "groundkit/_golden/corpus"
+"evals/judgments.jsonl" = "groundkit/_golden/judgments.jsonl"
 
 [tool.ruff]
 line-length = 100
