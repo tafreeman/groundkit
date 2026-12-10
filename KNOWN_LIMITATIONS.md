@@ -32,6 +32,7 @@ The sections below give the full detail, grouped by the build phase that
 introduced each item. Items marked FIXED are kept as a record.
 
 ## Retrieval, service surface and LLM boundary (Phases 3 to 5)
+## Current state (all SPEC.md §9 phases, 0–7, done as of 0.2.1)
 
 Hybrid retrieval works end-to-end locally, behind opt-in flags: `grk
 ingest --dense` embeds each chunk into a LanceDB vector store alongside the
@@ -44,6 +45,9 @@ remains offline with no cloud credentials by default: no flag is required,
 and `grk search` defaults to, and stays on, BM25 (Q1,
 `docs/specs/phase-3-hybrid-retrieval.md`) — dense and hybrid are reachable
 to opt into, not the default. Caveats that still apply:
+to opt into, not yet the default. Every phase in SPEC.md §9 is done; what
+remains open is below, and the phase sections further down keep each phase's
+own caveats:
 
 - **The dense and fusion quality delta has been measured once, locally, and
   is not yet a standing CI result.** `grk eval --dense` emits `bm25` →
