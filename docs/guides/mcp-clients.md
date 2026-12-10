@@ -44,9 +44,13 @@ A collection (a named, self-contained index — the unit `grk ingest` and
 the server never creates one:
 
 ```bash
-grk ingest ./docs --index-dir .groundkit
+grk ingest ./docs --index-dir "$PWD/.groundkit"
 ```
 
+The absolute `--index-dir` avoids a defect in 0.2.1, the current PyPI
+release, where the default relative path crashes every command after the
+first (fixed on `main`, not yet released; see
+[Installation](../getting-started/installation.md#which-install-gets-which-fixes)).
 That writes a collection named `default` under `.groundkit/` (the same
 default every request below uses when it omits a collection name). See the
 [Quickstart](../getting-started/quickstart.md) if you want dense or hybrid
@@ -111,11 +115,11 @@ relative `--index-dir .groundkit` resolves against whatever that unpredictable
 working directory turns out to be, not against your project. `--base-dir` is
 required on both `serve` and `serve-mcp`: it is the containment root every
 citation (a pointer to the exact character range in a source file a result
-came from) is checked against before a chunk (the passage of a document that
-range sits inside — documents are split into chunks so a result can point at
-something small enough to check precisely) is returned, so an absolute path
-there is not a style preference, it is the value the server refuses to start
-without.
+came from) must resolve inside when `fetch_chunk` re-reads the source to
+verify a chunk (the passage of a document that range sits inside). `search`
+does not re-read sources per hit, so `fetch_chunk` is where this check runs.
+An absolute path there is not a style preference; it is the value the server
+refuses to start without.
 
 Restart Claude Desktop after editing the file for it to pick up the new
 server.

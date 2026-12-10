@@ -17,7 +17,10 @@ grk ingest notes.md --index-dir "$PWD/.groundkit"
 grk search "citation offsets" --index-dir "$PWD/.groundkit" --json > results.json
 ```
 
-Using an absolute index path avoids a relative-path issue in GroundKit 0.2.1.
+The absolute `--index-dir` matters on 0.2.1, the current PyPI release: with
+the default relative `.groundkit`, every command after the first fails with
+`ValueError: relative path can't be expressed as a file URI`. `main` fixes
+this but it is not released yet; see [Installation](installation.md#which-install-gets-which-fixes).
 From a clone, use `uv sync` instead of installing from PyPI, and prefix each
 `grk` command with `uv run`.
 
@@ -59,9 +62,18 @@ print(verified)  # True
 
 Run this with the same Python environment and from the same directory as the quickstart.
 
-`verify_citation` re-reads the source file and confirms the cited span still
-contains what the citation claims. That is what "citations are verifiable"
-means here — a property you can check, not an assurance.
+`verify_citation` re-reads the source file and compares the cited span with
+the text you pass in. It returns `True` when they match and `False` when the
+text in that span has changed. It raises `RetrievalError` when it cannot check
+at all: the file is missing or unreadable, it is now shorter than the cited
+span, or it is outside the folder you pass as the third argument. A citation
+for an ingested URL also needs `snapshot_dir=` (the collection's
+`<index-dir>/<collection>.snapshots` folder). That is what "citations are
+verifiable" means here — a property you can check, not an assurance.
+
+`grk search` itself does not run this check on every hit. Over MCP or REST,
+the `fetch_chunk` operation does the same comparison for one chunk and reports
+`verified`, `drifted` or `unresolvable`.
 
 ## Adding dense and hybrid retrieval
 
@@ -75,6 +87,10 @@ you get literal-word matches and meaning-based matches together.
 
 Hybrid needs those vectors, and they have to be there from the first ingest.
 **You cannot add the dense path to a collection that was built BM25-only:**
+
+This needs the `dense` extra (`pip install "groundkit[dense]"`; a clone's
+`uv sync` already includes it through the dev group) and a running
+[Ollama](https://ollama.com):
 
 ```bash
 ollama pull nomic-embed-text

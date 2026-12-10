@@ -8,11 +8,14 @@ it, and nothing about how the answer sounds tells you which one happened.
 
 groundkit is a retrieval system built to close that specific gap: finding
 the right passage, and proving it is the right passage. Every result names
-the exact source file and character range it came from — a **citation** —
-and groundkit re-reads that file and checks the text is actually there
-before returning the result, rather than trusting its own pointer. Getting
-a pointer that precise starts with splitting every document into small,
-bounded passages (**chunks**) before anything is indexed or searched.
+the exact source file and character range it came from — a **citation**.
+Search returns the indexed text quickly and does not re-read the source for
+every hit. Before you rely on a result, `fetch_chunk` (over MCP or REST) or
+`verify_citation` (in Python) re-reads the source and confirms the cited text
+is still there. That checks the passage against its source; it does not check
+whether an AI's answer is supported by the passage. Getting a pointer that
+precise starts with splitting every document into small, bounded passages
+(**chunks**) before anything is indexed or searched.
 
 **Who this documentation is for:** engineers and technical evaluators
 looking at a retrieval component to sit underneath an AI assistant, a
@@ -57,7 +60,11 @@ default. Term by term:
     The deterministic core, the persisted index, hybrid retrieval, the eval
     harness, the LLM boundary (query rewrite, synthesis, redaction), the MCP
     server, the REST API, and the IaC are all built and gated, and the release
-    itself has shipped — `pip install groundkit` works. The phase plan in
+    itself has shipped — `pip install groundkit` works. One 0.2.1 defect
+    matters for first use: the default relative `--index-dir` crashes every
+    command after the first. It is fixed on `main` but not yet released, so
+    either install from source or pass an absolute `--index-dir` (see
+    [Installation](getting-started/installation.md)). The phase plan in
     [SPEC.md](https://github.com/tafreeman/groundkit/blob/main/SPEC.md) §9 is
     the authoritative status, and
     [Known limitations](limitations.md) is the authoritative list of what
@@ -100,8 +107,8 @@ semantic spaces corrupts an index quietly.
 
 - **[Installation](getting-started/installation.md)** — install, and what the
   optional extras cost you.
-- **[Quickstart](getting-started/quickstart.md)** — ingest a directory and
-  search it, in three commands.
+- **[Quickstart](getting-started/quickstart.md)** — index a file, search
+  it, and check a citation.
 - **[MCP clients](guides/mcp-clients.md)** — connect Claude Desktop or Claude
   Code to a running collection.
 - **[Retrieval modes](guides/retrieval-modes.md)** — which mode to use, and
