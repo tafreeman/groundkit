@@ -1,7 +1,9 @@
 # Retrieval
 
-Search orchestration, reciprocal-rank fusion, cross-encoder rerank and citation
-resolution. This is the deterministic core: no LLM runs on any path in this package.
+This package runs a search, fuses BM25 and dense rankings with reciprocal-rank
+fusion, reranks with the optional cross-encoder and resolves citations. No LLM runs on
+any path in it, and `tests/test_deterministic_core.py` fails if this package imports
+one of the chat-model modules.
 
 ## Search
 
@@ -13,11 +15,11 @@ resolution. This is the deterministic core: no LLM runs on any path in this pack
 
 ## Rerank
 
-`rerank_by_logits` re-scores results without re-deriving them: each reranked
-`RetrievalResult` keeps the `source_class` and `extractor` of the result it replaces,
-instead of reverting to the contract's `"text"`/`None` defaults. That keeps citation
-verification (see [Citations](#citations)) correct for a snapshot or extracted document
-after a rerank pass.
+`rerank_by_logits` re-scores results without re-deriving them. Each reranked
+`RetrievalResult` keeps the `source_class` and `extractor` of the result it replaces
+instead of reverting to the contract's `"text"` and `None` defaults, so citation
+verification (see [Citations](#citations)) still takes the right path for a snapshot
+or extracted document after a rerank pass.
 
 ::: groundkit.retrieval.rerank
 

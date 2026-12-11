@@ -455,8 +455,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
 ## Deployment (container, Kubernetes, Terraform)
 
 `infra/README.md` is the status board for what was run, with dated rows. Every
-path was exercised at least once; the scopes below are narrower than a green row
-reads.
+path was exercised at least once, but the scopes below are narrower than a green
+row suggests.
 
 - **A container cannot enforce the loopback bind.** Inside a container a process
   bound to `127.0.0.1` is reachable from nothing, so the image binds `0.0.0.0`
@@ -562,8 +562,8 @@ reads.
   `telemetry.configure_tracing()`, and a library embedder must call it too.
 - **Spans were verified against a live Jaeger in one session** for ingest,
   retrieve and synthesize, with the attribute allowlist holding (no query text,
-  source path or content). The synthesize check used the host's Ollama, because the compose
-  stack's own `ollama` volume holds only the embedding model.
+  source path or content). The synthesize check used the host's Ollama, because
+  the compose stack's own `ollama` volume holds only the embedding model.
 - **There is no per-file child span.** Per-file latency under `index_directory`'s
   concurrent fan-out needs its own decision about span semantics.
 
