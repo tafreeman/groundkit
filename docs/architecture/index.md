@@ -1,15 +1,16 @@
 # Architecture
 
-This page shows how groundkit's parts fit together and what enforces each of its
-non-negotiable principles. It is for anyone about to change the code, or who wants the
-shape of the system before reading one component. If a term (chunk, BM25, hybrid, eval
-harness, ADR) is new, [Concepts](../concepts.md) explains it first.
+This page shows how groundkit's components fit together and which mechanism enforces
+each of its non-negotiable principles. It is written for anyone who is about to change
+the code, or who wants to understand the structure of the system before reading about
+one component. If a term such as chunk, BM25, hybrid, eval harness or ADR is new to
+you, [Concepts](../concepts.md) explains it first.
 
 groundkit is a retrieval service built around one commitment:
 **[the core is deterministic, and the LLM sits at the boundary](../concepts.md#deterministic-core-llm-at-the-boundary).**
-Ingestion, chunking, indexing, scoring, fusion and citation resolution are pure, typed,
-tested code. No model runs in the retrieval path. So retrieval quality is *measurable*,
-which is why the
+Ingestion, chunking, indexing, scoring, fusion and citation resolution are all pure,
+typed, tested code, and no model runs in the retrieval path. As a result,
+retrieval quality is *measurable*, which is why the
 [eval harness](../concepts.md#measuring-quality-the-eval-harness) was built before hybrid
 retrieval and rerank.
 
@@ -26,13 +27,15 @@ evals/ (package)    deterministic metrics engine
 cli                 grk
 ```
 
-Every component boundary is a `typing.Protocol` seam with a conformance test. The
-predecessor project let its implementations drift from their interfaces because nothing
-checked; [ADR-0001](../adr/ADR-0001-promote-vs-rewrite.md) hazards 3-4 record the cost.
+Every component boundary is a `typing.Protocol` seam that has its own conformance test.
+The predecessor project allowed its implementations to drift from their interfaces
+because nothing checked them, and [ADR-0001](../adr/ADR-0001-promote-vs-rewrite.md)
+hazards 3-4 record what that cost.
 
 ## The principles, and what enforces each
 
-Each of SPEC.md §2's non-negotiables has a mechanism:
+Each of the non-negotiable principles in SPEC.md §2 has a concrete mechanism that
+enforces it:
 
 | Principle | What enforces it |
 |---|---|
@@ -45,19 +48,21 @@ Each of SPEC.md §2's non-negotiables has a mechanism:
 
 ## Data model
 
-Frozen Pydantic v2 models with `extra="forbid"`: `Document`, `Chunk` (`chunk_id`,
-`document_id`, `chunk_index`, `content`, character offsets `start_offset` and
-`end_offset`, `metadata`), `RetrievalResult` and `Citation`. Confidence thresholds are
-named constants. See the [contracts reference](../reference/contracts.md).
+The data model consists of frozen Pydantic v2 models with `extra="forbid"`: `Document`,
+`Chunk` (`chunk_id`, `document_id`, `chunk_index`, `content`, character offsets
+`start_offset` and `end_offset`, `metadata`), `RetrievalResult` and `Citation`.
+Confidence thresholds are defined as named constants. See the
+[contracts reference](../reference/contracts.md) for the full definitions.
 
 ## Persistence
 
-One set of files per collection in the index directory: a LanceDB table for vectors and
-chunk references, and SQLite for documents, chunks, offsets and the ingest state that
-makes re-indexing incremental. Content-hash dedup runs on write. A collection that has
-ingested URLs also has a `<collection>.snapshots/` directory holding the fetched content.
+Each collection has its own set of files in the index directory. A LanceDB table holds
+the vectors and chunk references, while a SQLite database holds the documents, chunks,
+offsets and the ingestion state that makes re-indexing incremental. Content-hash deduplication
+runs when data is written, and a collection that has ingested URLs also has a
+`<collection>.snapshots/` directory that holds the fetched content.
 
-Two consequences to know before you deploy:
+This layout has two consequences that you should understand before you deploy:
 
 - **SQLite here is content-bearing data, not just an index.** It holds your document
   text. Deletion behaviour, file permissions, backup scope and retention are product
@@ -70,11 +75,11 @@ Two consequences to know before you deploy:
 
 ## Where the decisions are recorded
 
-Every irreversible decision gets an **ADR**, a short record of what was decided, which
-alternatives were rejected and why (see
+Every irreversible decision gets an **ADR**, which is a short record of what was
+decided, which alternatives were rejected and why (see
 [Concepts](../concepts.md#adrs-recording-a-decision-so-it-stays-one)). The
-[ADR index](../adr/index.md) is the full list. The ones that explain the most about
-retrieval behaviour:
+[ADR index](../adr/index.md) is the full list, and the following records explain the
+most about retrieval behaviour:
 
 - [ADR-0002](../adr/ADR-0002-index-persistence.md): why SQLite is the truth and BM25
   rebuilds at open.

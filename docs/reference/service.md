@@ -1,7 +1,8 @@
 # Service
 
-The read-only surface: a FastAPI app, an MCP server over stdio and streamable HTTP, and
-the registry both dispatch through (ADR-0014).
+The service is groundkit's read-only surface, and it consists of a FastAPI application,
+an MCP server over stdio and streamable HTTP, and the operation registry that both of
+them dispatch through (ADR-0014).
 
 Both transports render the same registered operations from `TOOLS`, and parity tests
 catch a new operation that bypasses the registry. The two operational REST probes below
@@ -9,10 +10,10 @@ are the explicit exception. That is how "the service is read-only" is *enforced*
 asserted: `ToolSpec.side_effect` is a closed `Literal` with one member, and widening it
 is a change `mypy --strict` blocks until someone makes it visibly.
 
-There is no authentication on either transport. Two controls stand in its place and
-stop different callers. The bind address decides who can reach the port. `Host`
-validation (ADR-0024) decides which arriving requests are answered, because a browser
-can be walked onto a loopback socket by DNS rebinding without its owner routing to it.
+Neither transport has any authentication. Two controls stand in its place, and they
+stop different kinds of caller. The bind address decides who can reach the port, while
+`Host` validation (ADR-0024) decides which arriving requests are answered. This control exists because DNS
+rebinding can direct a browser onto a loopback socket without its owner routing to it.
 Neither is authentication, and a deliberately published bind (`--allow-remote-access`)
 turns the second off by design. See [Security](../security.md) and
 [Known limitations](../limitations.md) for what that leaves open,

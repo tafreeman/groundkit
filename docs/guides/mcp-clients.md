@@ -1,16 +1,18 @@
 # MCP clients
 
-This page connects groundkit to an AI assistant, Claude Desktop or Claude Code, so the
-assistant can search your documents and cite where an answer came from. MCP (Model
-Context Protocol) is the open standard that lets an assistant call an external tool
-this way. You only need to follow the configuration below.
+This page explains how to connect groundkit to an AI assistant, either Claude Desktop
+or Claude Code, so that the assistant can search your documents and cite where each
+answer came from. MCP (Model Context Protocol) is the open standard that lets an
+assistant call an external tool in this way, and the configuration below is all you
+need.
 
-`grk serve-mcp` speaks **stdio**: it exchanges messages over the process's standard
-input and output, which is how most desktop AI clients expect a local tool to work.
-`grk serve` mounts the same four operations over **streamable HTTP** and also mirrors
-them as a **REST** API for callers that do not want MCP. The target is that
-`grk ingest ./docs && grk serve-mcp` connects from Claude Desktop or Claude Code with
-config someone else could follow. This page is that config.
+`grk serve-mcp` uses the **stdio** transport, which exchanges messages over the
+process's standard input and output and is how most desktop AI clients expect a local
+tool to communicate. `grk serve` exposes the same four operations over **streamable
+HTTP** and also mirrors them as a **REST** API for callers that do not want to use
+MCP. The project's target is that `grk ingest ./docs && grk serve-mcp` connects from
+Claude Desktop or Claude Code with configuration that someone else could follow, and
+this page documents that configuration.
 
 ## Prerequisites
 
@@ -20,13 +22,13 @@ pip install groundkit
 
 (See [Installation](../getting-started/installation.md) to install from a clone.)
 
-No extra is needed for the server. FastAPI, its ASGI server and the MCP SDK are base
-dependencies, because
+The server does not require any optional extra, because FastAPI, its ASGI server and
+the MCP SDK are all base dependencies. The reason is that
 [ADR-0015](../adr/ADR-0015-service-dependencies-are-base-not-an-extra.md) holds that
 "an extra may gate an option on a command, never the command itself."
 
-A collection (a named, self-contained index) must exist before you point a client at
-it. The server never creates one:
+A collection, which is a named, self-contained index, must exist before you point a
+client at it, because the server never creates one:
 
 ```bash
 grk ingest ./docs --index-dir "$PWD/.groundkit"
@@ -36,10 +38,11 @@ The absolute `--index-dir` avoids a defect in 0.2.1, the current PyPI release, w
 the default relative path crashes every command after the first (fixed on `main`, not
 yet released; see
 [Installation](../getting-started/installation.md#which-install-gets-which-fixes)).
-This writes a collection named `default` under `.groundkit/`, the name every request
-below uses when it omits one. If you want dense or hybrid retrieval available to the
-client, see the [Quickstart](../getting-started/quickstart.md): vectors must exist
-from the first ingest.
+This command writes a collection named `default` under `.groundkit/`, and every
+request below uses that name when it does not specify one. If you want dense or hybrid
+retrieval to be available to the client, follow the
+[Quickstart](../getting-started/quickstart.md), because the embedding vectors must
+exist from the first ingest.
 
 ## Claude Desktop
 
@@ -94,16 +97,17 @@ Add a `groundkit` entry to `mcpServers`:
 
 **Use absolute paths for the arguments too.** Claude Desktop launches the server with
 a working directory of its own choosing, so a relative `--index-dir .groundkit`
-resolves against that directory, not your project. `--base-dir` is required on both
-`serve` and `serve-mcp`. It is the containment root every citation must resolve inside
-when `fetch_chunk` re-reads a source to verify a chunk. `search` does not re-read
-sources per hit, so `fetch_chunk` is where this check runs.
+resolves against that directory rather than your project. The `--base-dir` argument is
+required on both `serve` and `serve-mcp`, because it is the containment root that every
+citation must resolve inside when `fetch_chunk` re-reads a source to verify a chunk.
+Since `search` does not re-read sources for each result, `fetch_chunk` is where this
+verification runs.
 
 Restart Claude Desktop after editing the file.
 
 ## Claude Code
 
-The equivalent registration from the command line:
+You can register the same server with Claude Code from the command line:
 
 ```bash
 claude mcp add groundkit --scope project -- \
@@ -112,10 +116,11 @@ claude mcp add groundkit --scope project -- \
   --base-dir /absolute/path/to/docs
 ```
 
-The same `command` rule applies: the executable after `--` must be a path the client
-can run. `--scope project` writes the entry to a `.mcp.json` at the project root
-instead of your personal config, so a team can commit it beside the corpus it points
-at. The file has the same shape as the Claude Desktop block above:
+The same `command` rule applies here, so the executable after `--` must be a path that
+the client can run. The `--scope project` option writes the entry to a `.mcp.json` file
+at the project root instead of your personal configuration, which lets a team commit it
+alongside the corpus it points at. The file has the same structure as the Claude Desktop
+block above:
 
 ```json
 {
@@ -132,13 +137,13 @@ at. The file has the same shape as the Claude Desktop block above:
 }
 ```
 
-The paths inside must be absolute on whichever machine runs it. `.mcp.json` is checked
-out wherever a teammate clones the repo, but the server still starts in an
-unpredictable working directory.
+The paths inside this file must be absolute on whichever machine runs it. Although
+`.mcp.json` is checked out wherever a teammate clones the repository, the server still
+starts in an unpredictable working directory.
 
 ## The four tools
 
-SPEC.md §1.2 names four operations, and the server exposes exactly those:
+SPEC.md §1.2 names four operations, and the server exposes exactly those four as tools:
 
 | Tool | What it does | Returns |
 |---|---|---|
@@ -147,23 +152,24 @@ SPEC.md §1.2 names four operations, and the server exposes exactly those:
 | `list_collections` | Lists the collections in the server's index directory. | A list of collection names. |
 | `index_status` | Reports one collection's document and chunk counts, embedding identity and retriever rebuild counts. | Counts, the embedding manifest when the collection is dense, whether dense search is available on this server, the collection's schema version (below the current one means it must be re-ingested to accept writes) and the rebuild counters (ADR-0026). No document content, no source paths. |
 
-**Ingest is deliberately not among them.** Every operation is read-only, and adding a
-write would need an authentication story the service does not have (see Security posture
-below). `grk ingest` stays a local, operator-typed command. Nothing reachable over a
-transport can build or modify a collection.
+**Ingest is deliberately not among them.** Every operation is read-only, because adding
+a write operation would require an authentication mechanism that the service does not
+have (see Security posture below). `grk ingest` therefore remains a local command that
+an operator types, and nothing reachable over a transport can build or modify a
+collection.
 
 ## Streamable HTTP
 
-`grk serve` runs the FastAPI app and mounts the MCP streamable-HTTP transport at
-`/mcp`, with the same four operations as REST routes under `/v1/`. Point a
+`grk serve` runs the FastAPI application and mounts the MCP streamable-HTTP transport at
+`/mcp`, alongside the same four operations as REST routes under `/v1/`. Point a
 streamable-HTTP client at `http://<host>:<port>/mcp`, using the `--host` and `--port`
-you passed to `grk serve` (loopback by default).
+values you passed to `grk serve`, which default to a loopback address.
 
-Reach it by `127.0.0.1`, `localhost` or `[::1]` and nothing else is required. If you
-point a *custom* hostname at the service (a `hosts` entry, a local DNS alias, a tunnel
-that rewrites `Host`), the request is refused with 400 (REST) or 421 (`/mcp`) unless
-that name resolves to loopback, because the service validates the `Host` header on
-both transports
+If you reach the service through `127.0.0.1`, `localhost` or `[::1]`, no further
+configuration is required. If you point a *custom* hostname at the service, for example
+through a `hosts` entry, a local DNS alias or a tunnel that rewrites `Host`, the request
+is refused with 400 (REST) or 421 (`/mcp`) unless that name resolves to loopback. The
+service validates the `Host` header on both transports
 ([ADR-0024](../adr/ADR-0024-host-header-validation-on-both-transports.md)). A
 deliberately published bind (`--allow-remote-access`) accepts any `Host`. The matcher
 is case-sensitive and does not strip a trailing root dot, so `LOCALHOST` and
@@ -171,9 +177,9 @@ is case-sensitive and does not strip a trailing root dot, so `LOCALHOST` and
 
 Both transports dispatch through the same operation registry
 ([ADR-0014](../adr/ADR-0014-read-only-service-surface-and-outbound-endpoint-safety.md)
-decision 5), so a client on either exercises the same four operations against the same
-collections. Only the framing, the error rendering and, for HTTP, the bound socket
-differ.
+decision 5), so a client on either transport exercises the same four operations against
+the same collections. The only differences are the message framing, the way errors are
+rendered and, for HTTP, the bound network socket.
 
 ## Security posture
 
@@ -197,45 +203,48 @@ differ.
 Read [ADR-0014](../adr/ADR-0014-read-only-service-surface-and-outbound-endpoint-safety.md)
 for the reasoning, and [Security](../security.md) and
 [Known limitations](../limitations.md) for the rest. If you need remote access, put a
-reverse proxy with authentication in front of the loopback bind rather than passing
-`--allow-remote-access` directly to the internet.
+reverse proxy that enforces authentication in front of the loopback bind, rather than
+exposing the service directly to the internet with `--allow-remote-access`.
 
 ## Troubleshooting
 
 **`--base-dir` is required, and the server will not start without it, on both `serve`
 and `serve-mcp`.** It is the containment root that `fetch_chunk`'s verification checks
-every resolved path against. A service that could not verify a citation would ship the
-opposite of groundkit's product claim, so there is no default.
+every resolved path against. Because a service that could not verify a citation would
+contradict groundkit's central product claim, the option has no default value.
 
 **`--index-dir` must already exist; the server never creates it.** Point it at a
-directory you have already run `grk ingest` against. If the client reports the server
-exited immediately, check that the directory exists and is spelled the way you ingested
-it. A nonexistent directory at startup is refused, not created.
+directory where you have already run `grk ingest`. If the client reports that the server
+exited immediately, check that the directory exists and that its path is spelled the same
+way as when you ingested it. A nonexistent directory is refused at startup rather than
+created.
 
 **Asking for a collection that does not exist returns not-found, not a new empty
 collection.** Use `list_collections` to see what is there before calling `search`,
 `fetch_chunk` or `index_status` on a name you are unsure of.
 
-**If the client cannot launch `grk` at all,** the process has a different `PATH` from
-your shell; see the `command` warning above. This is the most common setup failure and
-looks like a server crash in most clients.
+**If the client cannot launch `grk` at all,** the client process has a different `PATH`
+from your shell, as described in the `command` warning above. This is the most common
+setup failure, and in most clients it looks like a server crash.
 
-**Test the command line before involving a client.** Every launch failure above is
-reproducible from a terminal, where the error is readable. Run the exact `command` and
-`args` from your config and send one frame:
+**Test the command line before involving a client.** You can reproduce every launch
+failure above from a terminal, where the error message is readable. Run the exact
+`command` and `args` from your configuration and send one protocol frame:
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}' \
   | /absolute/path/to/.venv/bin/grk serve-mcp --index-dir /abs/.groundkit --base-dir /abs/docs
 ```
 
-A JSON object on stdout naming `groundkit` means the server is fine and the problem is
-in the client config. A traceback, a "not found" or silence is the real error the
-client was hiding. **Stdout carries JSON-RPC frames and nothing else.** Logs go to
-stderr, so any non-JSON line on stdout is a bug worth reporting.
+If the server writes a JSON object naming `groundkit` to stdout, it is working and the
+problem is in the client configuration. A traceback, a "not found" message or silence
+is the real error that the client was hiding. **Stdout carries JSON-RPC frames and
+nothing else.** All logging goes to stderr, so any non-JSON line on stdout is a bug
+worth reporting.
 
 ## Next
 
 [Deployment](deployment.md) covers running `grk serve` as a long-lived,
-network-reachable service. Read its no-authentication warning first. [Retrieval
-modes](retrieval-modes.md) covers which mode suits what your assistant will search.
+network-reachable service, and you should read its no-authentication warning first.
+[Retrieval modes](retrieval-modes.md) explains which retrieval mode suits the content
+your assistant will search.
