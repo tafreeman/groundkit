@@ -9,9 +9,9 @@
 
 ## Where text can leave the process
 
-The policy above covers disclosure and operational scope. For the data-flow question
-(which paths transmit your document text, to where, and what is redacted first) see
-[The LLM boundary](architecture/llm-boundary.md). Redaction covers cloud **chat** egress
+The security policy above covers vulnerability disclosure and operational scope. For the
+data-flow question, meaning which paths transmit your document text, where they send it
+and what is redacted first, see [The LLM boundary](architecture/llm-boundary.md). Redaction covers cloud **chat** egress
 only. The cloud **embedding** boundary is deliberately unredacted (ADR-0017 decision 5),
 so a cloud embedding provider sees your document and query text in the clear regardless of
 redaction configuration.

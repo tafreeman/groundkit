@@ -1,8 +1,8 @@
 # Security
 
-This page covers how to report a vulnerability, then states what groundkit does
-and does not guard. Every claim is either enforced by a test or marked as not
-yet closed. Read it before you deploy groundkit anywhere but your own laptop,
+This page explains how to report a vulnerability and then states what groundkit
+does and does not guard against. Every claim is either enforced by a test or marked
+as not yet closed. Read it before you deploy groundkit anywhere but your own laptop,
 or before you expose its network surface beyond `127.0.0.1`. For plain-language
 definitions of *MCP*, *citation* and *local-first*, see
 [Concepts](https://tafreeman.github.io/groundkit/concepts/).
@@ -42,18 +42,18 @@ change, and must supersede ADR-0014 rather than amend it.
 
 **There is no authentication.** The service discloses document content and
 absolute filesystem paths to anyone who can reach the port. The `127.0.0.1`
-default bind decides who can reach it (ADR-0014 decision 7), and it is
+default bind decides who can reach it (ADR-0014 decision 7), and that default is
 load-bearing. A non-loopback `--host` is refused unless `--allow-remote-access`
-is also passed, and passing it prints a warning naming what is exposed. An
-operator who passes it has published their corpus.
+is also passed, and passing that flag prints a warning that names what is exposed.
+An operator who passes it has published their corpus.
 
 ## Inbound DNS rebinding (closed since v0.2.0, ADR-0024)
 
-A bind to loopback is not a boundary against a browser. A page on any site the
-victim visits can re-point its own hostname at `127.0.0.1` with a short-TTL DNS
-answer. The browser then treats the service as same-origin, with no CORS
-preflight and a fully readable response, while the connection genuinely arrives
-from loopback. Only the `Host` header still names the attacker.
+A bind to loopback is not a security boundary against a browser, because a page on
+any site the victim visits can re-point its own hostname at `127.0.0.1` with a
+short-TTL DNS answer. The browser then treats the service as same-origin, with no
+CORS preflight and a fully readable response, while the connection genuinely arrives
+from loopback, and only the `Host` header still names the attacker.
 
 Both surfaces now check it against **one** allow-list derived at serve time from
 the bind address:

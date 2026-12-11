@@ -1,11 +1,11 @@
 # Configuration
 
-Typed configuration, frozen and fail-closed: an unknown key raises at construction time,
-and there is no lenient mode.
+groundkit's configuration objects are typed, frozen and fail-closed, so an unknown key
+raises an error at construction time, and there is no lenient mode.
 
-API keys are never configuration values. `EmbeddingConfig` carries the *name* of the
-environment variable to read at call time, so a key cannot end up in a config dump, a log
-line or an index manifest (SPEC.md §7).
+API keys are never stored as configuration values. Instead, `EmbeddingConfig` carries
+the *name* of the environment variable to read at call time, which means a key cannot
+end up in a configuration dump, a log line or an index manifest (SPEC.md §7).
 
 !!! warning "`base_url` decides where your text goes, not `provider`"
 
