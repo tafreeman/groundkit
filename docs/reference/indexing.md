@@ -1,41 +1,44 @@
 # Index
 
-Two search backends, plus the store both are rebuilt from. Neither backend persists its
-own on-disk form: `BM25Index.from_store()` and a freshly populated in-memory vector
-index are both derived at open time from
-[`SQLiteMetadataStore`](#groundkit.index.metadata.SQLiteMetadataStore), the durable
-truth for documents and chunks (ADR-0002). No in-process index state may shadow
-persisted state (SPEC.md §2), so postings and vectors cannot drift from what SQLite
-holds.
+A collection has two search backends and one store of record. SQLite
+([`SQLiteMetadataStore`](#groundkit.index.metadata.SQLiteMetadataStore)) holds
+documents and chunks and is the durable truth (ADR-0002). The BM25 index is never
+written to disk: `BM25Index.from_store()` rebuilds it in memory from SQLite each
+time a retriever opens. Dense vectors are the exception, because they live in their
+own LanceDB store at `<index-dir>/<collection>.lance`. SQLite and LanceDB share no
+transaction, so the two can disagree after a crash; [Known
+limitations](../limitations.md) lists the cases and how each one shows up.
 
 ## Lexical (BM25)
 
-Ported near-verbatim from ARP (ADR-0001): pure Python, no dependencies.
-`BM25Index.search` returns `(Chunk, score)` pairs rather than building a
-`RetrievalResult`; joining a chunk to its document's source path is the retrieval
-layer's job (see [Retrieval](retrieval.md)).
+`BM25Index` is ported almost unchanged from ARP (ADR-0001), in pure Python with no
+dependencies. `BM25Index.search` returns `(Chunk, score)` pairs instead of building a
+`RetrievalResult`, because joining a chunk to its document's source path is the
+retrieval layer's job (see [Retrieval](retrieval.md)).
 
 ::: groundkit.index.bm25
 
 ## Dense (vector)
 
-`InMemoryVectorStore` is the offline and dev double, importable with no optional extra.
-`LanceDBVectorStore` is the persisted backend behind the `dense` extra, with
-`lancedb` and `pyarrow` imported lazily so a BM25-only install pays for neither. Both
-stores close two ported ARP defects (ADR-0001): hazard 3, a metadata filter accepted
-through `**kwargs` and never applied, and hazard 5, a document ID reaching an
-unescaped LanceDB delete predicate. Filtering happens *before* top-k truncation, so a
-filtered query cannot lose real matches to higher-scoring unfiltered ones.
+`InMemoryVectorStore` is the offline and test double, and you can import it with no
+optional extra. `LanceDBVectorStore` is the persisted backend behind the `dense`
+extra, and it imports `lancedb` and `pyarrow` lazily, so a BM25-only install pays for
+neither. Both stores fix two defects from the ARP code (ADR-0001): hazard 3, a
+metadata filter that was accepted through `**kwargs` and never applied, and hazard 5,
+a document ID that reached a LanceDB delete predicate unescaped. A metadata filter is
+applied before the results are cut to `top_k`, so a filtered query cannot lose real
+matches to higher-scoring chunks the filter excludes.
 
 ::: groundkit.index.dense
 
 ## Metadata store
 
-The durable truth for documents and chunks (ADR-0002): one SQLite connection per
-collection with `foreign_keys=ON` and `journal_mode=WAL`, and every call serialized
-through one `asyncio.Lock` held across the awaited call. The lock, not the flag, makes
-concurrent awaits safe against sqlite3's thread-safety limits. It also owns the ADR-0004
-collection manifest, which binds a collection to the embedding `(provider, model_name,
-dimensions)` triple it was built with (see [Configuration](config.md)).
+`SQLiteMetadataStore` keeps one SQLite connection per collection with
+`foreign_keys=ON` and `journal_mode=WAL`, and it serializes every call through one
+`asyncio.Lock` held across the awaited call. The lock, not a connection flag, is what
+makes concurrent awaits safe given sqlite3's thread-safety limits. The store also
+owns the ADR-0004 collection manifest, which binds a collection to the embedding
+`(provider, model_name, dimensions)` triple it was built with (see
+[Configuration](config.md)).
 
 ::: groundkit.index.metadata
