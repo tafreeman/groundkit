@@ -9,10 +9,11 @@ you, [Concepts](../concepts.md) explains it first.
 groundkit is a retrieval service built around one commitment:
 **[the core is deterministic, and the LLM sits at the boundary](../concepts.md#deterministic-core-llm-at-the-boundary).**
 Ingestion, chunking, indexing, scoring, fusion and citation resolution are all pure,
-typed, tested code, and no model runs in the retrieval path. As a result,
+typed, tested code, and no generative model runs in the retrieval path. As a result,
 retrieval quality is *measurable*, which is why the
 [eval harness](../concepts.md#measuring-quality-the-eval-harness) was built before hybrid
-retrieval and rerank.
+retrieval and rerank. Dense search and rerank do run embedding and cross-encoder models,
+but those only score text and never write it.
 
 ## Components
 
@@ -27,19 +28,18 @@ evals/ (package)    deterministic metrics engine
 cli                 grk
 ```
 
-Every component boundary is a `typing.Protocol` seam that has its own conformance test.
+Every component boundary is a `typing.Protocol` seam with a conformance test.
 The predecessor project allowed its implementations to drift from their interfaces
 because nothing checked them, and [ADR-0001](../adr/ADR-0001-promote-vs-rewrite.md)
 hazards 3-4 record what that cost.
 
 ## The principles, and what enforces each
 
-Each of the non-negotiable principles in SPEC.md §2 has a concrete mechanism that
-enforces it:
+Each of SPEC.md §2's non-negotiables has a mechanism:
 
 | Principle | What enforces it |
 |---|---|
-| Deterministic core, LLM at the boundary | No model import anywhere under `retrieval/`; the rerank model import is deferred and optional. See [The LLM boundary](llm-boundary.md). |
+| Deterministic core, LLM at the boundary | No LLM import anywhere under `retrieval/`; the rerank model import is deferred and optional. See [The LLM boundary](llm-boundary.md). |
 | Citations are verifiable | Every result carries document ID, chunk ID and char offsets; `retrieval.verify_citation` re-reads the source and checks them. |
 | Anonymization at the LLM boundary | Enforced on cloud **chat** egress (`build_chat` wraps it in `RedactingChat`, no opt-out); deliberately absent on the embedding boundary (ADR-0017 decision 5). [The LLM boundary](llm-boundary.md) states what the pattern pass does and does not cover. |
 | Fail closed | Frozen Pydantic models with `extra="forbid"`; an unconfigured provider raises a typed error; no cross-provider embedding fallback, ever. |
@@ -48,7 +48,7 @@ enforces it:
 
 ## Data model
 
-The data model consists of frozen Pydantic v2 models with `extra="forbid"`: `Document`,
+The data model is frozen Pydantic v2 models with `extra="forbid"`: `Document`,
 `Chunk` (`chunk_id`, `document_id`, `chunk_index`, `content`, character offsets
 `start_offset` and `end_offset`, `metadata`), `RetrievalResult` and `Citation`.
 Confidence thresholds are defined as named constants. See the
@@ -62,7 +62,7 @@ offsets and the ingestion state that makes re-indexing incremental. Content-hash
 runs when data is written, and a collection that has ingested URLs also has a
 `<collection>.snapshots/` directory that holds the fetched content.
 
-This layout has two consequences that you should understand before you deploy:
+Two consequences to know before you deploy:
 
 - **SQLite here is content-bearing data, not just an index.** It holds your document
   text. Deletion behaviour, file permissions, backup scope and retention are product

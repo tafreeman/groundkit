@@ -1,7 +1,7 @@
 # Installation
 
-This page explains how to install groundkit and helps you decide which optional
-components you need. The base installation does not require any accounts, API keys or
+This page gets groundkit onto your machine and tells you which optional pieces you
+need. The base installation does not require any accounts, API keys or
 other running services.
 
 groundkit targets Python 3.11+ and uses [uv](https://docs.astral.sh/uv/), a Python
@@ -13,7 +13,7 @@ The current PyPI release is 0.2.1, and it has one defect that matters on first u
 If you leave `--index-dir` at its default, which is the relative path `.groundkit`,
 every command after the first one fails with `ValueError: relative path can't be
 expressed as a file URI`. The fix is already on `main` but has not been published in
-a PyPI release yet, so until the next release you should do one of the following:
+a PyPI release yet, so until the next release, do one of these:
 
 - Install from source to get the fix:
 
@@ -44,9 +44,9 @@ The base installation needs no credentials.
 
 ## From a clone
 
-You need a clone if you want to develop against groundkit (see
-[Development install](#development-install)) or to run the evaluation harness on
-version 0.2.1. The 0.2.1 wheel does not include the golden corpus that `grk eval`
+Use a clone to develop against groundkit (see
+[Development install](#development-install)) or to run the eval harness on
+0.2.1. The 0.2.1 wheel does not include the golden corpus that `grk eval`
 scores, while `main` does include it in the wheel (see `CHANGELOG.md`, Unreleased).
 
 ```bash
@@ -55,7 +55,7 @@ cd groundkit
 uv sync
 ```
 
-After `uv sync` finishes, you have the same base installation plus the evaluation
+After `uv sync` finishes, you have the same base installation plus the eval
 harness (see [Eval harness](../guides/evals.md)).
 
 ## Extras
@@ -83,8 +83,8 @@ example `pip install "groundkit[dense]"`, or from a clone with `uv sync --extra 
     uv sync --extra rerank
     ```
 
-    This extra adds `sentence-transformers`, which also installs torch and makes it a
-    multi-gigabyte installation. It enables the optional reranker, which is a slower
+    This extra adds `sentence-transformers`, and through it torch, a multi-gigabyte
+    install. It enables the optional reranker, which is a slower
     but more accurate second pass over the top few results. The extra is not part of
     the development dependency group, and the default CI job never installs it, so a
     separate gated workflow verifies the backend instead.
@@ -105,7 +105,7 @@ example `pip install "groundkit[dense]"`, or from a clone with `uv sync --extra 
     ```
 
     These extras add `pypdf` and `beautifulsoup4`, which support citation verification
-    for PDF and HTML sources. Note that `grk ingest` does not yet read local `.pdf` or
+    for PDF and HTML sources. `grk ingest` does not yet read local `.pdf` or
     `.html` files; see [Known limitations](../limitations.md) and
     [Extracted and remote source loaders](../specs/loaders-extracted-and-remote-sources.md).
     The `html` extra is also what allows `grk ingest <url>` to ingest a page that returns
@@ -115,7 +115,7 @@ example `pip install "groundkit[dense]"`, or from a clone with `uv sync --extra 
 ## An embedding provider
 
 Dense and hybrid retrieval both need embeddings, which by default come from a local
-Ollama instance. Pull an embedding model with the following command:
+Ollama instance. Pull an embedding model:
 
 ```bash
 ollama pull nomic-embed-text
@@ -141,8 +141,8 @@ uv run pytest --cov && uv run coverage report
 ```
 
 CI enforces the 80% coverage floor twice, once on the whole package and once on the
-SPEC.md §8 core subset, so a well-tested peripheral module cannot compensate for an
-under-tested core module. The core subset is defined by the list in the
+SPEC.md §8 core subset, so a well-covered peripheral module cannot offset an
+under-tested core one. The core subset is defined by the list in the
 `[tool.groundkit.coverage]` table of `pyproject.toml`. See [CONTRIBUTING.md](https://github.com/tafreeman/groundkit/blob/main/CONTRIBUTING.md)
 for the full gate list.
 
@@ -154,7 +154,7 @@ uv run mkdocs serve
 ```
 
 The documentation build requires the `dense` extra, because the API reference imports
-groundkit in order to render it. CI builds the site with `--strict`, so a broken link,
+groundkit to render it. CI builds the site with `--strict`, so a broken link,
 a missing anchor or a page that is absent from the navigation will fail the build.
 
 ## Next

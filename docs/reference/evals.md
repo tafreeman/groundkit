@@ -1,6 +1,6 @@
 # Eval harness
 
-You reach most of the evaluation harness through `grk eval`. The [eval harness
+You reach most of the eval harness through `grk eval`. The [eval harness
 guide](../guides/evals.md) explains what it measures and how to reproduce any report it
 writes.
 

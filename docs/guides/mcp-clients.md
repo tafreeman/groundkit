@@ -1,18 +1,17 @@
 # MCP clients
 
-This page explains how to connect groundkit to an AI assistant, either Claude Desktop
-or Claude Code, so that the assistant can search your documents and cite where each
-answer came from. MCP (Model Context Protocol) is the open standard that lets an
-assistant call an external tool in this way, and the configuration below is all you
-need.
+This page connects groundkit to an AI assistant, Claude Desktop or Claude Code, so the
+assistant can search your documents and cite where an answer came from. MCP (Model
+Context Protocol) is the open standard that lets an assistant call an external tool in
+this way, and the configuration below is all you need.
 
 `grk serve-mcp` uses the **stdio** transport, which exchanges messages over the
 process's standard input and output and is how most desktop AI clients expect a local
 tool to communicate. `grk serve` exposes the same four operations over **streamable
 HTTP** and also mirrors them as a **REST** API for callers that do not want to use
-MCP. The project's target is that `grk ingest ./docs && grk serve-mcp` connects from
-Claude Desktop or Claude Code with configuration that someone else could follow, and
-this page documents that configuration.
+MCP. The target is that `grk ingest ./docs && grk serve-mcp` connects from Claude
+Desktop or Claude Code with configuration someone else could follow. This page is that
+configuration.
 
 ## Prerequisites
 
@@ -22,8 +21,8 @@ pip install groundkit
 
 (See [Installation](../getting-started/installation.md) to install from a clone.)
 
-The server does not require any optional extra, because FastAPI, its ASGI server and
-the MCP SDK are all base dependencies. The reason is that
+The server needs no extra. FastAPI, its ASGI server and the MCP SDK are base
+dependencies, because
 [ADR-0015](../adr/ADR-0015-service-dependencies-are-base-not-an-extra.md) holds that
 "an extra may gate an option on a command, never the command itself."
 
@@ -163,13 +162,13 @@ collection.
 `grk serve` runs the FastAPI application and mounts the MCP streamable-HTTP transport at
 `/mcp`, alongside the same four operations as REST routes under `/v1/`. Point a
 streamable-HTTP client at `http://<host>:<port>/mcp`, using the `--host` and `--port`
-values you passed to `grk serve`, which default to a loopback address.
+you passed to `grk serve` (loopback by default).
 
 If you reach the service through `127.0.0.1`, `localhost` or `[::1]`, no further
-configuration is required. If you point a *custom* hostname at the service, for example
-through a `hosts` entry, a local DNS alias or a tunnel that rewrites `Host`, the request
-is refused with 400 (REST) or 421 (`/mcp`) unless that name resolves to loopback. The
-service validates the `Host` header on both transports
+configuration is required. If you point a *custom* hostname at the service, the request
+is refused with 400 (REST) or 421 (`/mcp`) unless that name resolves to loopback. A
+custom hostname can come from a `hosts` entry, a local DNS alias or a tunnel that
+rewrites `Host`. The service validates the `Host` header on both transports
 ([ADR-0024](../adr/ADR-0024-host-header-validation-on-both-transports.md)). A
 deliberately published bind (`--allow-remote-access`) accepts any `Host`. The matcher
 is case-sensitive and does not strip a trailing root dot, so `LOCALHOST` and
@@ -210,8 +209,8 @@ exposing the service directly to the internet with `--allow-remote-access`.
 
 **`--base-dir` is required, and the server will not start without it, on both `serve`
 and `serve-mcp`.** It is the containment root that `fetch_chunk`'s verification checks
-every resolved path against. Because a service that could not verify a citation would
-contradict groundkit's central product claim, the option has no default value.
+every resolved path against. A service that could not verify a citation would ship the
+opposite of groundkit's product claim, so there is no default.
 
 **`--index-dir` must already exist; the server never creates it.** Point it at a
 directory where you have already run `grk ingest`. If the client reports that the server
@@ -245,6 +244,6 @@ worth reporting.
 ## Next
 
 [Deployment](deployment.md) covers running `grk serve` as a long-lived,
-network-reachable service, and you should read its no-authentication warning first.
+network-reachable service. Read its no-authentication warning first.
 [Retrieval modes](retrieval-modes.md) explains which retrieval mode suits the content
 your assistant will search.
