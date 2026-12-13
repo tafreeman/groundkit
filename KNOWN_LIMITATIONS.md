@@ -43,11 +43,11 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   and only documents whose content later changes gain them.
   - `dense` and `hybrid` search against a collection with no embedding manifest
     raise `ConfigurationError` (ADR-0008), so the half-dense case is loud.
-  - Nothing detects a manifest-bound collection that is only partly embedded.
-    Nothing detects a later loss of some vectors either (for example rows
-    deleted from the `.lance` store): re-ingest skips unchanged documents, dense
-    search returns the surviving subset as a success, and `index_status` still
-    reports full counts (`BACKLOG.md` GK-034). groundkit does detect total loss.
+  - Nothing detects a manifest-bound collection that is only partly embedded, or
+    a later loss of some vectors (for example rows deleted from the `.lance`
+    store): re-ingest skips unchanged documents, dense search returns the
+    surviving subset as a success, and `index_status` still reports full counts
+    (`BACKLOG.md` GK-034). groundkit does detect total loss.
   - Fix: delete `<collection>.sqlite3` and `<collection>.lance`, then re-ingest
     with `--dense`.
 - **A change to chunker behaviour does not re-chunk an existing collection.**
@@ -144,15 +144,15 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   bounds it, because the loader refuses a body past `DEFAULT_MAX_BYTES` rather
   than truncating it, and a truncated read would give offsets into a partial document.
   The snapshot and scratch writes run off the event loop.
-- **Snapshot cleanup is per document; collection-level deletion does not
-  exist.** The indexer removes a document's snapshot when it skips the document
-  as unchanged or replaces, deletes or prunes it (ADR-0023). Nothing deletes a whole collection, so
-  removing one means a manual `rm` of `<collection>.sqlite3`,
-  `<collection>.lance` and `<collection>.snapshots/`. Cleanup is best-effort: a
-  snapshot the indexer cannot unlink (permissions, a Windows share violation) is
-  a logged warning, the next ingest of that source retries it, and there is no
-  `grk gc`. A backup must cover all three artifacts; a restore from the
-  `.sqlite3` alone cannot verify a `snapshot` citation.
+- **Snapshot cleanup is per document; collection-level deletion does not exist.** The
+  indexer cleans up snapshots one document at a time. On an unchanged skip it removes the
+  new fetch's duplicate and keeps the stored copy, and on a replace, delete or prune it
+  removes the old document's copy (ADR-0023). Nothing deletes a whole collection, so
+  removing one means a manual `rm` of `<collection>.sqlite3`, `<collection>.lance` and
+  `<collection>.snapshots/`. Cleanup is best-effort: a snapshot the indexer cannot unlink
+  (permissions, a Windows share violation) is a logged warning, the next ingest of that
+  source retries it, and there is no `grk gc`. A backup must cover all three artifacts; a
+  restore from the `.sqlite3` alone cannot verify a `snapshot` citation.
 - **On Windows the snapshot symlink guard is a no-op.** `O_NOFOLLOW` does not
   exist there, so `utils/path_safety.py` uses `0` and nothing follows or refuses
   a symlinked snapshot path. Both regression tests skip on win32. CI runs Linux.
@@ -285,10 +285,10 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   - Matching is case-sensitive and does not strip a trailing root dot, so the
     service refuses `LOCALHOST` and `localhost.` (400 REST, 421 MCP). The trigger to
     fix it is a real client that cannot be configured around it.
-  - `grk serve` resolves a hostname `--host` twice (once to derive the
-    allow-list, once to bind), and the answers can differ. The dangerous direction needs control of
-    DNS for the operator's own bind name plus `--allow-remote-access`. It never
-    resolves address literals, including the default bind.
+  - `grk serve` resolves a hostname `--host` twice (once to derive the allow-list, once to
+    bind), and the answers can differ. The dangerous direction needs control of DNS for
+    the operator's own bind name plus `--allow-remote-access`. `grk serve` never resolves
+    address literals, including the default bind.
   - `grk serve` classifies `--host ''` by resolving the empty string, which
     differs by platform. On Windows the allow-list is correctly unrestricted; on glibc the
     fail-closed branch makes it loopback-only on an all-interfaces bind, refusing
@@ -535,12 +535,12 @@ row suggests.
   module builds (ADR-0020 decision 3). A default VPC that is all-public with no
   NAT does not satisfy the requirement: `associate_public_ip_address` is pinned
   `false`, so the apply succeeds and bootstrap then fails at `dnf install`.
-- **The module derives embedding egress in Terraform, and `plan` refuses two
+- **The Terraform module derives the embedding egress rule, and `plan` refuses two
   endpoint forms.** The standing egress rule is TCP 443, and `embedding_base_url` adds
-  a rule for its own port when that is not 443 (Ollama listens on 11434). A DNS
-  name cannot become a CIDR at plan time and needs `embedding_egress_cidr`. An
-  IPv6 endpoint is unsupported at any port, because the module writes `cidr_ipv4`
-  rules only.
+  a rule for its own port when that is not 443 (Ollama listens on 11434). A DNS name
+  cannot become a CIDR at plan time and needs `embedding_egress_cidr`. An IPv6
+  endpoint is unsupported at any port, because the module writes `cidr_ipv4` rules
+  only.
 - **The module limits some Terraform inputs to character classes** because
   bootstrap writes them into files on the instance. `container_image`, `embedding_base_url` and
   `collection` exclude the single quote, `$`, backticks, backslashes and
@@ -548,12 +548,11 @@ row suggests.
   `data_volume_type` accepts only `gp3` and `gp2`: `io1`/`io2` need an `iops`
   argument the module does not set, and `st1`/`sc1` have a 125 GiB minimum the
   default size violates.
-- **The Terraform input refusals that are resource `precondition` blocks have
-  never executed.** `terraform validate` does not evaluate a precondition and
-  `terraform console` cannot reach one, so nothing offline can. CI checks the
-  state they reject, not the rejection (`infra/terraform/aws-ec2/README.md`). The
-  `instance_type` refusal is a variable `validation`, which `terraform console`
-  can check directly.
+- **CI does not check the Terraform resource `precondition` refusals.** They
+  passed under `terraform test` with a mocked provider on 2026-08-16
+  (`infra/README.md`), but no workflow re-runs that suite. CI checks the state
+  they reject, not the rejection. The `instance_type` refusal is a variable
+  `validation`, which `terraform console` can check directly.
 - **The Terraform apply has run once, with a narrow scope:** one real AWS
   account and region, BM25-only, without SSM VPC endpoints. It needed a NAT
   gateway and route table created outside the module.
@@ -564,10 +563,11 @@ row suggests.
   `opentelemetry-api` (a base dependency) spans are non-recording. Installing the
   `otel` extra and setting `OTEL_*` is not enough on its own: the CLI calls
   `telemetry.configure_tracing()`, and a library embedder must call it too.
-- **One session checked spans against a live Jaeger** for ingest,
-  retrieve and synthesize, with the attribute allowlist holding (no query text,
-  source path or content). The synthesize check used the host's Ollama, because
-  the compose stack's own `ollama` volume holds only the embedding model.
+- **Spans have been checked against a live Jaeger in one session only**, for
+  ingest, retrieve and synthesize, with the attribute allowlist holding (no
+  query text, source path or content). The synthesize check used the host's
+  Ollama, because the compose stack's own `ollama` volume holds only the
+  embedding model.
 - **There is no per-file child span.** Per-file latency under `index_directory`'s
   concurrent fan-out needs its own decision about span semantics.
 

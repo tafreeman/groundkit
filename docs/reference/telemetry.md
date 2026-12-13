@@ -12,9 +12,10 @@ nothing configured, `get_tracer()` still returns a tracer, but every span is
 non-recording, so nothing is exported and nothing fails. That is documented
 `opentelemetry-api` behaviour, not a groundkit fallback.
 
-To ship spans to a collector, install the `otel` extra and call
-`configure_tracing()`. The CLI calls it for you, and a library caller has to call it
-too. [ADR-0022](../adr/ADR-0022-observability-dependency-shape-and-span-attribute-allowlist.md)
+To ship spans to a collector, install the `otel` extra, set `OTEL_EXPORTER_OTLP_ENDPOINT`
+(or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and call `configure_tracing()`. The CLI calls it
+for you, and a library caller has to call it too.
+[ADR-0022](../adr/ADR-0022-observability-dependency-shape-and-span-attribute-allowlist.md)
 records the dependency shape and the span attribute allowlist that keeps query text,
 source paths and document content out of every exported span.
 

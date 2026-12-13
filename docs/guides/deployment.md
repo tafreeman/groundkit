@@ -79,13 +79,13 @@ interface of the host.
 
 ## The container image
 
-Every option below runs this image. It is a multi-stage build from the repository
-root, so the shipped image holds only what it needs to run, and it runs as a fixed
-non-root uid (`10001`) on a read-only root filesystem. The uid is part of the image's public
-contract: a Kubernetes `runAsUser`, a Docker named volume's inherited ownership and a
-host bind mount must all name the same identity.
+Every option below runs this image. It is a multi-stage build from the repository root, so
+the shipped image holds only what it needs to run, and it runs as a fixed non-root uid
+(`10001`). Every deployment path here mounts its root filesystem read-only. The uid is
+part of the image's public contract: a Kubernetes `runAsUser`, a Docker named volume's
+inherited ownership and a host bind mount must all name the same identity.
 
-Each of the three paths gets a different mode.
+The image has three paths that matter, and only the index is writable.
 
 | Path | Mode | Why |
 |---|---|---|
@@ -129,10 +129,10 @@ that separates a receive problem from an export problem.
 
 What a span may carry is an allowlist, not a denylist
 ([ADR-0022](../adr/ADR-0022-observability-dependency-shape-and-span-attribute-allowlist.md)
-decision 3). A span holds the collection, mode, counts, latency and a typed failure
-code, and never query text, chunk content, citation spans, absolute source paths or
-metadata-filter values. That rule is stricter than the one for logs, because a span
-attribute exists to leave the process.
+decision 3). A span can hold things like the collection, mode, counts, latency, model
+names and a typed failure code, but never query text, chunk content, citation spans,
+absolute source paths or metadata-filter values. That rule is stricter than the one for
+logs, because a span attribute exists to leave the process.
 
 ## Kubernetes
 
@@ -175,11 +175,11 @@ the alternatives. The decisive one is storage, not provider preference: SQLite's
 coordination uses a memory-mapped `-shm` sidecar that is not reliable over a network
 filesystem, which rules out every serverless-container-plus-managed-filesystem option.
 
-The rest of this section is for whoever runs `terraform apply`. Skip to
-[Verification status](#verification-status) if you only need the shape of the guarantee.
-`plan` refuses two of these five details, and the other three otherwise show up
-only after a clean apply, as an instance that boots and looks healthy but serves
-nothing.
+The rest of this section is for whoever runs `terraform apply`. Skip to [Verification
+status](#verification-status) if you only need the shape of the guarantee. Each of these
+five details can otherwise let an apply succeed and still leave you without a working
+service. The module handles some of them for you and refuses bad input for others at
+`plan`, and each bullet says which.
 
 - The instance needs outbound HTTPS during bootstrap, because it installs docker and
   pulls the image, so a private subnet needs a NAT gateway. `create_ssm_vpc_endpoints`

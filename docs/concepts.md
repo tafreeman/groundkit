@@ -252,13 +252,14 @@ machine-learning sense but scores deterministically and never generates text.
 
 A language model is different in kind. It is useful for open-ended language tasks and
 unsuited to any step that must be *right* every time: it can phrase the same request
-two ways on two separate calls. groundkit therefore draws a hard line: **no model runs
-anywhere in the retrieval or citation path.** A language model appears only at the
-*boundary*, where it has three optional uses. It can rewrite a query before it is
-searched, write a synthesized answer from chunks retrieval already found and verified,
-or act as an advisory judge of whether that answer stayed faithful to its citations.
-Every one of those uses is skippable, and turning them off changes nothing about
-search, ranking or citation.
+two ways on two separate calls. groundkit therefore draws a hard line: **no generative
+model runs anywhere in the retrieval or citation path.** Dense search does run an
+embedding model on your query, and rerank runs a cross-encoder, but both only produce
+numbers to rank by. A language model appears only at the *boundary*, where it has
+three optional uses. It can rewrite a query before it is searched, write a synthesized
+answer from chunks retrieval already found and verified, or act as an advisory judge
+of whether that answer stayed faithful to its citations. Every one of those uses is
+skippable, and turning them off changes nothing about search, ranking or citation.
 
 Deterministic code can be tested exhaustively, so a passing test suite means what it
 says, whereas an LLM call cannot be verified that way. Confining the language model
