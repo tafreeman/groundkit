@@ -1,6 +1,6 @@
 # Service
 
-The service is groundkit's read-only surface, and it consists of a FastAPI application,
+The service is groundkit's read-only surface: a FastAPI application,
 an MCP server over stdio and streamable HTTP, and the operation registry that both of
 them dispatch through (ADR-0014).
 
@@ -11,8 +11,8 @@ asserted: `ToolSpec.side_effect` is a closed `Literal` with one member, and wide
 is a change `mypy --strict` blocks until someone makes it visibly.
 
 Neither transport has any authentication. Two controls stand in its place, and they
-stop different kinds of caller. The bind address decides who can reach the port, while
-`Host` validation (ADR-0024) decides which arriving requests are answered. This control exists because DNS
+stop different kinds of caller. The bind address decides who can reach the port.
+`Host` validation (ADR-0024) decides which arriving requests are answered, because DNS
 rebinding can direct a browser onto a loopback socket without its owner routing to it.
 Neither is authentication, and a deliberately published bind (`--allow-remote-access`)
 turns the second off by design. See [Security](../security.md) and

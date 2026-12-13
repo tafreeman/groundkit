@@ -4,7 +4,7 @@ This page answers one question: **when does anything you have indexed, or anythi
 type into a query, leave this machine, and what gets stripped out first?** Read it
 before you index sensitive material or turn on a cloud embedding or chat provider.
 [Concepts](../concepts.md) explains the terms (*embedding*, *reranker*, "the LLM
-boundary"). One additional term is defined here: **redaction** is a pattern-based pass
+boundary"). One term is defined here: **redaction** is a pattern-based pass
 that replaces values such as email addresses and phone numbers with placeholder tokens
 before the text reaches a cloud provider. It does not promise to catch everything
 sensitive, as the sections below explain.
@@ -50,10 +50,9 @@ path where the process reaches out to an address you gave it (URL ingestion, row
 
 `OllamaEmbedder` POSTs to `{base_url}/api/embed` with the raw text of every chunk at
 ingest and the raw query at search. `base_url` defaults to `http://127.0.0.1:11434`
-(`config.DEFAULT_OLLAMA_BASE_URL`). The text is transmitted, but only to the loopback
-address, so it never reaches a network interface, and that default is the entire basis of
-the local-first guarantee. SPEC.md §7 records this endpoint as the one named exception to
-the SSRF guard.
+(`config.DEFAULT_OLLAMA_BASE_URL`). The text is sent, but to loopback,
+so it never reaches a network interface. That default is the whole local-first guarantee.
+SPEC.md §7 records this endpoint as the one named exception to the SSRF guard.
 
 !!! note "`base_url` is operator-controlled and not validated as loopback"
 
@@ -95,7 +94,7 @@ from the provider.**
 
 `CrossEncoderReranker` is a *local* model (see
 [Concepts](../concepts.md#reranking-a-slower-more-careful-second-pass)) that scores
-query/passage pairs in-process, so no chunk text is transmitted in order to rerank it. The
+query/passage pairs in-process, so no chunk text is transmitted to rerank it. The
 only network event happens on the first load, when `sentence_transformers.CrossEncoder`
 resolves the model name against a model host and downloads the weights to a local cache.
 Only the model name is sent over the network, and only once. If your machine is
@@ -110,16 +109,16 @@ sends the query, the candidate answer and the source texts. Because the provider
 egress point, the inventory above lists providers rather than features.
 
 **Local (`OllamaChat`, the default):** the prompt is sent to loopback verbatim, as in
-row 1. Because it never leaves the machine, a redaction pass would add cost without any
-benefit (ADR-0017).
+row 1. It does not leave the machine, so a redaction pass would add cost for no benefit
+(ADR-0017).
 
 **Cloud (`OpenAICompatChat`):** `build_chat` always wraps it in `RedactingChat`. There is
 no bare-cloud-chat path and no opt-out flag, and a cloud chat config with an explicitly
 empty pattern set is refused at construction. Each call builds a fresh `Redactor`, redacts
-the prompt and system text, and restores the tokens in the completion. Creating a new
-redactor for each call is essential, because a long-lived redactor would let `restore()`
-expand a token created in one request into a value captured in another. That would be a
-cross-request disclosure caused by the mitigation itself, and a regression test covers it.
+the prompt and system text, and restores the tokens in the completion. Each call needs
+its own redactor, because a long-lived one would let `restore()` expand a token created
+in one request into a value captured in another. That would be a cross-request disclosure
+caused by the mitigation itself, and a regression test covers it.
 
 **What the pattern pass covers:** the default floor is structural: emails, E.164/US phone
 shapes, IPv4 addresses and long secret-shaped tokens. **Person names are redacted only via
@@ -131,7 +130,7 @@ promise. If you configure none, assume names cross the wire.
 
 `UrlLoader` (`grk ingest <url>`, ADR-0016 Wave 4) fetches a *new* document in and stores a
 local snapshot of what it read. It is listed here because "the process opens a socket to an
-address derived from user input" is exactly the situation that the SSRF guard in SPEC.md §7
+address derived from user input" is the shape SPEC.md §7's SSRF guard
 exists for. This loader shares that guard (`utils/url_safety.py`) with the cloud
 embedding path in row 2.
 

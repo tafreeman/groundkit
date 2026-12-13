@@ -1,7 +1,7 @@
 # Quickstart
 
-This page walks you through indexing a small document, searching it and checking a
-result against its original source. It continues from
+This page indexes a small document, searches it and checks a result against its
+source. It continues from
 [Installation](installation.md), so run the commands below in a new working
 directory. You do not need any credentials or a model server.
 
@@ -31,13 +31,12 @@ Ingestion is also incremental, so if you run it again, unchanged files are skipp
 based on their content hash.
 
 `grk search` then rebuilt the index from disk, scored your query with BM25 and
-returned results that each carry a citation. A citation consists of the source path
+returned results that each carry a citation. A citation is the source path
 plus character offsets that point at the exact span the result came from.
 
 ## Verifying a citation
 
-You can confirm that the offsets in a result really resolve to the cited text with a
-short script:
+You can confirm the offsets resolve to the cited text with a short script:
 
 ```python
 import asyncio
@@ -58,14 +57,14 @@ Run this in the same Python environment and directory as the commands above.
 
 `verify_citation` re-reads the source file and compares the cited span with the text
 that you pass in. It returns `True` when the two match and `False` when the text in
-that span has changed. It raises `RetrievalError` when it cannot perform the check at
+that span has changed. It raises `RetrievalError` when it cannot check at
 all. That happens if the file is missing or unreadable, if it is now shorter than the
 cited span, or if it is outside the folder you pass as the third argument. A citation
 for an ingested URL also needs `snapshot_dir=`, which is the collection's
 `<index-dir>/<collection>.snapshots` folder.
 
 `grk search` does not run this verification on every result. Over MCP or REST, the
-`fetch_chunk` operation performs the same comparison for a single chunk and reports
+`fetch_chunk` operation does the same comparison for one chunk and reports
 `verified`, `drifted` or `unresolvable`.
 
 ## Adding dense and hybrid retrieval
@@ -80,7 +79,7 @@ Hybrid retrieval needs those vectors from the first ingest. **You cannot add the
 dense path to a collection that was built BM25-only.** You need a running
 [Ollama](https://ollama.com) and the `dense` extra, which you install with
 `pip install "groundkit[dense]"`. In a clone, `uv sync` already includes the extra
-through the dev group.
+through the dev group. Then run:
 
 ```bash
 ollama pull nomic-embed-text

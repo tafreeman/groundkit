@@ -27,15 +27,14 @@ evals/ (package)    deterministic metrics engine
 cli                 grk
 ```
 
-Every component boundary is a `typing.Protocol` seam that has its own conformance test.
+Every component boundary is a `typing.Protocol` seam with a conformance test.
 The predecessor project allowed its implementations to drift from their interfaces
 because nothing checked them, and [ADR-0001](../adr/ADR-0001-promote-vs-rewrite.md)
 hazards 3-4 record what that cost.
 
 ## The principles, and what enforces each
 
-Each of the non-negotiable principles in SPEC.md §2 has a concrete mechanism that
-enforces it:
+Each of SPEC.md §2's non-negotiables has a mechanism:
 
 | Principle | What enforces it |
 |---|---|
@@ -48,7 +47,7 @@ enforces it:
 
 ## Data model
 
-The data model consists of frozen Pydantic v2 models with `extra="forbid"`: `Document`,
+The data model is frozen Pydantic v2 models with `extra="forbid"`: `Document`,
 `Chunk` (`chunk_id`, `document_id`, `chunk_index`, `content`, character offsets
 `start_offset` and `end_offset`, `metadata`), `RetrievalResult` and `Citation`.
 Confidence thresholds are defined as named constants. See the
@@ -62,7 +61,7 @@ offsets and the ingestion state that makes re-indexing incremental. Content-hash
 runs when data is written, and a collection that has ingested URLs also has a
 `<collection>.snapshots/` directory that holds the fetched content.
 
-This layout has two consequences that you should understand before you deploy:
+Two consequences to know before you deploy:
 
 - **SQLite here is content-bearing data, not just an index.** It holds your document
   text. Deletion behaviour, file permissions, backup scope and retention are product

@@ -1,7 +1,7 @@
 # Eval harness
 
-This page explains what groundkit measures, how to regenerate any number it reports,
-how far you can trust one of those numbers and which checks are advisory only. An
+This page shows what groundkit measures, how to regenerate any number it reports,
+how far one of those numbers can be trusted, and which checks are advisory only. An
 evaluation (eval) harness is a fixed, checked-in set of test questions with
 known-correct answers that is scored automatically, which turns "I think this is
 better" into a number that anyone can reproduce.

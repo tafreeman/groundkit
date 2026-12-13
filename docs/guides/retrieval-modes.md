@@ -96,8 +96,8 @@ deleting one without the other leaves a collection whose two halves disagree.
 
 The search fails loudly rather than answering
 ([ADR-0008](../adr/ADR-0008-dense-search-requires-a-dense-collection.md)). It used to
-return BM25's ranking stamped `"stage": "fusion"`, which labelled lexical results as
-hybrid with no error and no way for a caller to detect the substitution.
+return BM25's ranking stamped `"stage": "fusion"`: lexical results labelled as hybrid,
+with no error and no way for a caller to tell.
 
 `--mode bm25` is unaffected, and a dense-paired retriever may still search with `bm25`,
 because only the modes that need vectors are refused. The inverse hazard is a BM25-only

@@ -5,15 +5,15 @@ gets written, and what makes a citation *verified* rather than merely *asserted*
 This page explains each of those terms once, so you do not need a background in
 information retrieval or machine learning to follow the rest of the documentation.
 If you already know the territory, skim it for what is specific to this project:
-the grounding mechanism, the evaluation harness's baseline discipline and exactly
+the grounding mechanism, the eval harness's baseline discipline and exactly
 where the LLM boundary sits.
 
 ## Grounding, and why "verified" beats "asserted"
 
 Grounding is the idea groundkit is built around. If you ask a language model a
-factual question, it answers fluently whether or not it actually knows the answer.
-That behavior is called **hallucination**. Nothing forces the words it
-generates to correspond to anything real. The failure that matters is "wrong with
+factual question, it answers fluently whether or not it knows the answer.
+That is called **hallucination**: nothing forces the words it generates to
+correspond to anything real. The failure that matters is "wrong with
 no way to tell", since a hallucinated answer and a correct one read identically
 until someone checks.
 
@@ -25,8 +25,8 @@ groundkit ties every passage it returns to an exact **character range in a
 specific source file**: not "somewhere in `policy.md`", but "`policy.md`, exactly
 these characters." That means it can re-open the source, re-read the range and
 confirm that the text is still there. If the document changed after it was indexed,
-the verification reports the citation as **drifted**, and if the source cannot be
-checked at all, it reports `unresolvable` rather than guessing.
+the check reports the citation as **drifted**. If the source cannot be checked at all,
+it reports `unresolvable` rather than guessing.
 
 - **Asserted** means "trust the index": a passage is returned because it was
   retrieved.
@@ -46,9 +46,9 @@ exact fields.
 
 ## Chunks and character offsets
 
-A search index cannot hand back a 40-page document as "the answer", because the
-useful unit is usually a paragraph or two. Before anything is indexed, groundkit
-therefore splits each document into **chunks**. These are overlapping windows of a
+A search index cannot hand back a 40-page document as "the answer". The useful unit
+is a paragraph or two. Before anything is indexed, groundkit splits each document
+into **chunks**. These are overlapping windows of a
 few hundred to a couple of thousand characters, cut on natural boundaries such as
 paragraphs and headings where possible. The overlap matters because without it, an
 answer that straddles a cut gets sliced into two halves, and neither half is enough
@@ -57,14 +57,14 @@ to answer the question.
 Every chunk records **exactly where it came from** in a `start_offset` and an
 `end_offset`, which are character positions in the original document. The chunk's
 text is always the literal substring of its parent between them. The data model
-enforces that arithmetic. As a result, a buggy chunker cannot construct an invalid
-chunk. A chunk without a reliable offset is only a quotation, while a chunk with one
-is a **citation**.
+enforces that arithmetic, so a buggy chunker cannot construct an invalid chunk. A
+chunk without a reliable offset is only a quote, while a chunk with one is a
+**citation**.
 
 ## Two ways to find the right text
 
-groundkit can search a collection in two different ways, and it includes both
-because each one fails in situations where the other succeeds.
+groundkit can search a collection two ways, and they fail differently, which is why
+it has both.
 
 ### BM25: matching words
 
@@ -77,7 +77,7 @@ service.
 
 BM25 is excellent at names, product codes, error messages and exact phrases, but it
 is also **blind to synonyms**. If you search for "car", a chunk that only says
-"automobile" receives a score of zero.
+"automobile" scores zero.
 
 ### Embeddings: matching meaning
 
@@ -116,7 +116,7 @@ and an embedding similarity are different kinds of number on incomparable scales
 **Reciprocal Rank Fusion (RRF)** avoids the problem by discarding the scores and
 using only *rank*. Every result earns `1 / (k + its rank)` points from each list it
 appears in, where `k` is a small constant, and those points are added together. A
-chunk that ranks well in both lists therefore comes out on top, while one that ranks
+chunk that ranks well in both lists comes out on top, while one that ranks
 well in only one list still earns credit. RRF considers only position, never how
 confident either retriever was.
 
@@ -140,8 +140,8 @@ and then lets the cross-encoder re-score and reorder only that shortlist.
 
 **A cross-encoder is not a language model.** It is a small local scoring model that
 reads a (query, passage) pair and outputs a number, without ever generating text. It
-runs offline once its weights are cached, so it belongs to the deterministic side of
-this project. The reranker is wired into the evaluation harness (`grk eval --rerank`)
+runs offline once its weights are cached, and it belongs to the deterministic side of
+this project. The reranker is wired into the eval harness (`grk eval --rerank`)
 and, optionally, into the service (`grk serve --rerank`), but not into `grk
 search`. See [Retrieval modes](guides/retrieval-modes.md) and
 [ADR-0012](adr/ADR-0012-rerank-eval-stage-reorders-upstream-stage.md).
@@ -151,9 +151,9 @@ search`. See [Retrieval modes](guides/retrieval-modes.md) and
 ### Why measure before you build
 
 It is tempting to add a feature that sounds like it should help, such as dense
-retrieval, fusion or reranking, and then assume that it does. groundkit built its
-measurement tool before those features existed, so there was already a way to test
-whether a retrieval change helps over a fixed set of known-answer questions. Every
+retrieval, fusion or reranking, and then assume that it does. groundkit built the tool
+that measures whether a retrieval change helps, over a fixed set of known-answer
+questions, before those features existed. Every
 retrieval feature added since then reports a result against the same reference point
 in the same generated report, including when it did not clearly beat what came
 before. The point is not that every feature has to win, but that the project cannot
@@ -162,8 +162,8 @@ fool itself about which ones did.
 ### The golden corpus
 
 The **golden corpus** is a small, hand-curated set of documents together with a list
-of questions that someone has already answered by hand, recording which document and
-which exact quotation answers each one. Because the corpus is fixed and versioned,
+of questions someone has already answered by hand: for each, which document and which
+exact quote answers it. Because the corpus is fixed and versioned,
 the same questions run against the same documents after every change, so scores are
 comparable from one run to the next. It also deliberately includes ambiguous
 questions and questions the corpus *cannot* answer, which measures whether a
@@ -179,9 +179,9 @@ straddles a chunk boundary does not make the score depend on chunk size.
 
 **nDCG@10** (normalized discounted cumulative gain) *does* take position into
 account, so a ranking that puts the right answer first scores higher than one that
-buries it near the bottom of the top 10. Yet recall@10 counts both as a hit.
-In other words, recall@k tells you whether the retriever found the answer, and nDCG
-tells you whether it placed that answer near the top.
+buries it near the bottom of the top 10. Yet recall@10 counts both as a hit. recall@k
+tells you whether the retriever found the answer, and nDCG tells you whether it placed
+that answer near the top.
 
 ### The baseline, and what "delta" means
 
@@ -207,8 +207,7 @@ See [Eval harness](guides/evals.md) to run all of it yourself.
 
 **MCP (Model Context Protocol)** is an open standard that lets an AI assistant call
 external tools in the middle of a conversation, instead of only generating text from
-what it already knows. The only requirement is that both the assistant and the tool
-implement the protocol.
+what it already knows. Both sides need to speak MCP.
 
 groundkit runs an MCP server that exposes four read-only tools:
 
@@ -221,8 +220,8 @@ groundkit runs an MCP server that exposes four read-only tools:
 
 Once you point an MCP-capable assistant such as Claude Desktop or Claude Code at a
 running server, it can search your indexed documents during a conversation and
-receive grounded, citation-bearing passages. You then no longer need to paste text
-into the chat. See [MCP clients](guides/mcp-clients.md) to connect one.
+receive grounded, citation-bearing passages. You do not have to paste text into the
+chat. See [MCP clients](guides/mcp-clients.md) to connect one.
 
 ## Local-first: no cloud credentials required
 
@@ -243,8 +242,7 @@ what is not closed even then. Read it before you point anything at a cloud endpo
 
 ## Deterministic core, LLM at the boundary
 
-This separation is the organizing principle behind most of the other design
-decisions.
+This is the organizing principle behind most other decisions.
 
 Most of what groundkit does, including reading files, chunking, scoring BM25,
 computing embedding distances, fusing rankings and re-verifying a citation, is
@@ -252,15 +250,15 @@ computing embedding distances, fusing rankings and re-verifying a citation, is
 time. That includes the cross-encoder reranker, which is a model in the
 machine-learning sense but scores deterministically and never generates text.
 
-A language model is different in kind, because it can phrase the same request two
-ways on two separate calls. That makes it useful for open-ended language tasks and
-unsuited to any step that must be *right* every time. groundkit therefore draws a
-hard line: **no model runs anywhere in the retrieval or citation path.** A language
-model appears only at the *boundary*, where it has three optional uses. It can
-rewrite a query before it is searched, write a synthesized answer from chunks that
-retrieval has already found and verified. It can also act as an advisory judge of whether that
-answer stayed faithful to its citations. Every one of those uses is skippable, and turning
-them off changes nothing about search, ranking or citation.
+A language model is different in kind. It is useful for open-ended language tasks and
+unsuited to any step that must be *right* every time: it can phrase the same request
+two ways on two separate calls. groundkit therefore draws a hard line: **no model runs
+anywhere in the retrieval or citation path.** A language model appears only at the
+*boundary*, where it has three optional uses. It can rewrite a query before it is
+searched, write a synthesized answer from chunks retrieval already found and verified,
+or act as an advisory judge of whether that answer stayed faithful to its citations.
+Every one of those uses is skippable, and turning them off changes nothing about
+search, ranking or citation.
 
 Deterministic code can be tested exhaustively, so a passing test suite means what it
 says, whereas an LLM call cannot be verified that way. Confining the language model
