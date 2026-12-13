@@ -1,8 +1,8 @@
 # Answer
 
-The composition root behind `grk answer` (ADR-0019): an optional query rewrite, a
-retrieval search, cited synthesis and an optional advisory faithfulness judge, wired
-into one call and one report.
+This module is the composition root behind `grk answer` (ADR-0019). It wires an
+optional query rewrite, a retrieval search, cited synthesis and an optional advisory
+faithfulness judge into one call and one report.
 
 Every collaborator *instance* is injected. Resolving a chat config, constructing a chat
 provider and opening a `Retriever` over a persisted collection are the caller's job, so

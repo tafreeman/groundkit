@@ -1,31 +1,31 @@
 # Eval harness
 
-This page shows what groundkit measures, how to regenerate any number it reports,
-how far one of those numbers can be trusted, and which checks are advisory only. An
-eval harness is a fixed, checked-in set of test questions with known-correct answers,
-scored automatically. It turns "I think this is better" into a number anyone can
-reproduce.
+This page explains what groundkit measures, how to regenerate any number it reports,
+how far you can trust one of those numbers and which checks are advisory only. An
+evaluation (eval) harness is a fixed, checked-in set of test questions with
+known-correct answers that is scored automatically, which turns "I think this is
+better" into a number that anyone can reproduce.
 
-The harness landed before hybrid retrieval and before rerank, so every retrieval
-feature since has arrived with a **delta** (the measured difference against a
-baseline, positive or negative) rather than an argument for itself.
+The harness was built before hybrid retrieval and rerank. As a result, every retrieval feature
+added since then has arrived with a **delta**, meaning the measured difference against
+a baseline, positive or negative, rather than with an argument for itself.
 
 ```bash
 uv run grk eval
 ```
 
-This is offline, credential-free and reproducible from a clean clone. It builds a
-throwaway index over the committed golden corpus, scores it with the same
-deterministic BM25 path `grk search` uses, and writes a full report to
+This command runs offline, needs no credentials and is reproducible from a clean
+clone. It builds a temporary index over the committed golden corpus, scores it with the
+same deterministic BM25 path that `grk search` uses and writes a full report to
 `evals/results/latest.json`.
 
-That path is gitignored. Reports are regenerated, never committed, because a report
-in git is a number that was true once (SPEC.md §2). Two directories do hold committed
-artifacts, `evals/perf/` and `evals/beir/`, as a narrow exception: each is dated
-evidence for one argument (a performance baseline a refactor is judged against, and
-one external-benchmark validation run). No number from either is quoted on this site
-or in the README. Read them in the file, beside the commit and corpus hash they came
-from.
+That path is gitignored. Reports are regenerated rather than committed, because a
+report stored in git only records a number that was true once (SPEC.md §2). Two
+directories, `evals/perf/` and `evals/beir/`, do hold committed artifacts as a narrow
+exception, because each is dated evidence for one argument: a performance baseline that
+a refactor is judged against, and one external-benchmark validation run. No number from
+either directory is quoted on this site or in the README, so read them in the file,
+beside the commit and corpus hash they came from.
 
 ## What is measured
 
@@ -48,15 +48,15 @@ adversarial ones: documents containing planted prompt-injection text (wording th
 tries to make an AI reader treat content as an instruction) that must never surface
 as instructions.
 
-The normal offline CI job checks corpus integrity: schema validity, unique IDs,
-category coverage and a size floor. The floor is asserted in the test, not in a
-document, so prose that drifts cannot weaken the gate.
+The normal offline CI job checks the integrity of the corpus, including schema validity,
+unique IDs, category coverage and a minimum size. That minimum is asserted in the test
+rather than in a document, so prose that drifts out of date cannot weaken the gate.
 
 ## Running the harness over another corpus
 
-The golden corpus is the default, not the only option. `--corpus-dir` and
-`--judgments` point `grk eval` at any directory of documents plus a judgments file
-that satisfies the contract in `evals/README.md`.
+The golden corpus is the default but not the only option. The `--corpus-dir`
+and `--judgments` options point `grk eval` at any directory of documents together with
+a judgments file that satisfies the contract in `evals/README.md`.
 
 `groundkit.evals.beir` converts a **BEIR** dataset (the standard public collection of
 retrieval benchmarks, each with documents, queries and relevance labels) into that
@@ -79,9 +79,9 @@ uv run grk eval \
   --judgments ./scifact-gk/judgments.jsonl
 ```
 
-The adapter downloads nothing (you supply a BEIR directory) and has no `grk` verb,
-because adapting a dataset *writes* a corpus and the CLI's eval surface reads one.
-Three mismatches it resolves in the open:
+The adapter downloads nothing, so you supply the BEIR directory yourself. It also has
+no `grk` verb, because adapting a dataset *writes* a corpus while the CLI's evaluation
+surface only reads one. It resolves three mismatches in the open:
 
 - **BEIR relevance is per document; a groundkit judgment is a verbatim quote.** Each
   adapted gold quote is the document's *entire* text, so the harness resolves it at
@@ -109,9 +109,9 @@ Three mismatches it resolves in the open:
 
 ## Baseline discipline
 
-BM25-only is the baseline. Every retrieval feature reports its delta against it, and a
-feature that does not beat the baseline is reported as not beating it. To measure the
-dense and hybrid paths you need a real embedding model:
+BM25-only retrieval is the baseline. Every retrieval feature reports its delta against
+that baseline, and a feature that does not beat it is reported as not beating it. To
+measure the dense and hybrid paths, you need a real embedding model:
 
 ```bash
 uv run grk eval --dense --embed-model nomic-embed-text
@@ -186,27 +186,28 @@ uv run grk eval --synthesis --judge --chat-model <chat-model>
 
 ## The gated workflows
 
-An offline CI job runs on every change using only what is on the CI machine. Two
-paths cannot be proved that way, so each has a **gated** workflow that runs weekly and
-on an opt-in PR label, because of what it costs:
+An offline CI job runs on every change and uses only what is already on the CI machine.
+Two code paths cannot be verified that way, so each of them has a **gated** workflow,
+which runs weekly and on an opt-in pull request label because of what it costs:
 
 | Workflow | Proves | Why it is separate |
 |---|---|---|
 | `eval-gated.yml` | The real-model dense/fusion delta, and, with a chat model from the same Ollama service, the `--synthesis --judge` echo check and faithfulness judge | Needs a running Ollama and pulls an embedding model and a chat model |
 | `rerank-gated.yml` | That a real cross-encoder emits raw unbounded logits, the premise the sigmoid exists for | Pulls torch, a multi-gigabyte install CI's default job must never carry |
 
-Neither is `continue-on-error`, because each is the sole proof of its backend (SPEC.md
-§3). `rerank-gated` also fails if its tests *skip*, since a gate that silently skips
-is indistinguishable from one that passed.
+Neither workflow is set to `continue-on-error`, because each one is the only proof that
+its backend works (SPEC.md §3). `rerank-gated` also fails if its tests *skip*, since a
+gate that silently skips is indistinguishable from a gate that passed.
 
 ## The faithfulness judge
 
-"LLM-as-judge" means a second AI model grades the first one's answer. It scales where
-human review does not, but the grader can be wrong, which is why the result is advisory.
-The judge checks whether an answer's content matches what its citations say, with a
-schema-validated verdict and an injectable model call so unit tests never touch the
-network. `grk eval --judge` runs it across the golden corpus; `grk answer --judge` runs
-the same judge over one query outside the harness.
+"LLM-as-judge" means that a second AI model grades the answer produced by the first one.
+This approach scales where human review does not, but the grader can be wrong, which is
+why its result is only advisory. The judge checks whether an answer's content matches
+what its citations say, returning a schema-validated verdict through an injectable model
+call so that unit tests never touch the network. `grk eval --judge` runs it across the
+golden corpus, while `grk answer --judge` runs the same judge on a single query outside
+the harness.
 
 **It is advisory only. It exits 0 and gates nothing until it has been calibrated
 against human labels.** An uncalibrated judge that blocks a merge is a coin flip with

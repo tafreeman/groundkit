@@ -1,12 +1,12 @@
 # Eval harness
 
-Most of the harness is reached through `grk eval`. The [eval harness
-guide](../guides/evals.md) covers what it measures and how to reproduce any report it
+You reach most of the evaluation harness through `grk eval`. The [eval harness
+guide](../guides/evals.md) explains what it measures and how to reproduce any report it
 writes.
 
-The two modules below have no CLI verb and are called from Python. One *writes* a corpus,
-which the read-only eval surface is not the place for. The other answers a question about
-a report after the fact, not during a run.
+The two modules below have no command-line verb, so you call them from Python. One of
+them *writes* a corpus, which does not belong on the read-only evaluation surface, and
+the other answers a question about a report after the run has finished.
 
 ## Significance
 

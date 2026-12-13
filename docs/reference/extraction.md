@@ -1,12 +1,12 @@
 # Extraction & snapshots
 
-Two leaf modules shared by callers at opposite ends of a document's life (ADR-0016). The
-extractor that built a document's content at ingest time is the one that
+These two leaf modules are shared by callers at opposite ends of a document's life
+(ADR-0016). The extractor that built a document's content at ingest time is the one that
 [`retrieval.citations.resolve_citation`](retrieval.md#groundkit.retrieval.citations.resolve_citation)
-calls again to re-derive that text when it verifies a citation. One implementation per
-format, used from both sides, makes "the same extractor that produced it" (ADR-0016
-decision 2) true by construction. Neither module imports the other, and both sit outside
-`ingestion/` and `retrieval/`, following `identity.py`'s precedent, so sharing them
+calls again to re-derive that text when it verifies a citation. Using one implementation
+per format from both sides makes "the same extractor that produced it" (ADR-0016
+decision 2) true by construction. Neither module imports the other. Both sit outside
+`ingestion/` and `retrieval/`, following the precedent of `identity.py`, so sharing them
 creates no dependency edge between those packages.
 
 ## Extraction
