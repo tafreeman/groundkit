@@ -13,8 +13,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   release, install from source or pass an absolute `--index-dir`.
 - **`grk ingest` cannot read local `.pdf` or `.html` files.** It reads `.md`,
   `.markdown` and `.txt`, and `http(s)` URLs.
-- **`search` results are not re-checked against their sources.** `fetch_chunk`
-  and `verify_citation` are the steps that check.
+- **`search` does not re-check its results against their sources.**
+  `fetch_chunk` and `verify_citation` are the steps that check.
 - **Hybrid search cannot return "nothing found",** and dense search does not as
   configured. BM25 can.
 - **`--dense` does not backfill an existing collection, and a chunker change
@@ -27,15 +27,15 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
 
 ## Ingest and indexing
 
-- **Local PDF and HTML files cannot be ingested.** `PdfExtractor` and
+- **`grk ingest` cannot read local PDF or HTML files.** `PdfExtractor` and
   `HtmlExtractor` exist behind the `pdf` and `html` extras, and
   `resolve_citation` uses them to re-extract text when it verifies a citation.
   No `grk ingest` path turns a local PDF or HTML file into a document, so
-  re-extraction is exercised by tests, not by a live ingest. The multi-loader
-  dispatch it needs is not designed
+  only tests exercise re-extraction, not a live ingest. The multi-loader
+  dispatch it needs has no design yet
   (`docs/specs/loaders-extracted-and-remote-sources.md` §9.6). URL ingest works
-  and stores a `snapshot`-class document; the extractor identity is not recorded
-  on it.
+  and stores a `snapshot`-class document, but the document does not record the
+  extractor identity.
 - **Turning on `--dense` does not backfill an existing collection.** The
   incremental skip check runs before chunking and embedding, and its key
   (ADR-0009) deliberately leaves out the embedding identity. A collection first
@@ -43,11 +43,11 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   and only documents whose content later changes gain them.
   - `dense` and `hybrid` search against a collection with no embedding manifest
     raise `ConfigurationError` (ADR-0008), so the half-dense case is loud.
-  - A manifest-bound collection that is only partly embedded is not detected.
-    Losing some vectors later (for example rows deleted from the `.lance`
-    store) is also not detected: re-ingest skips unchanged documents, dense
+  - Nothing detects a manifest-bound collection that is only partly embedded.
+    Nothing detects a later loss of some vectors either (for example rows
+    deleted from the `.lance` store): re-ingest skips unchanged documents, dense
     search returns the surviving subset as a success, and `index_status` still
-    reports full counts (`BACKLOG.md` GK-034). Total loss is detected.
+    reports full counts (`BACKLOG.md` GK-034). groundkit does detect total loss.
   - Fix: delete `<collection>.sqlite3` and `<collection>.lance`, then re-ingest
     with `--dense`.
 - **A change to chunker behaviour does not re-chunk an existing collection.**
@@ -68,27 +68,27 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   the new vectors, delete the previous document's vectors, commit SQLite last.
   SQLite is never ahead of the vector store, and a document never has zero
   vectors mid-write.
-  - A vector store *behind* SQLite is silent: the document is skipped as
-    unchanged and never appears in dense results.
+  - A vector store *behind* SQLite is silent: the indexer skips the document as
+    unchanged, and it never appears in dense results.
   - A crash can leave vectors under a document ID SQLite never recorded. These
     orphans are loud: `Retriever.search` raises `RetrievalError` for any query
     that ranks one, not only queries about that document. Prune sweeps iterate
     SQLite, so they cannot reach them. Recovery is deleting and rebuilding the
     collection. Closing the gap needs a two-phase commit that
     `MetadataStoreProtocol` does not expose.
-  - A mismatch between vectors deleted and chunks deleted is logged and shown in
-    `IndexReport`, not raised, because a BM25-to-dense upgrade legitimately
+  - The indexer logs a mismatch between vectors deleted and chunks deleted and
+    shows it in `IndexReport` rather than raising it, because a BM25-to-dense upgrade legitimately
     deletes chunks and zero vectors.
-  - A BM25-only ingest into a manifest-bound collection is refused with
-    `ConfigurationError` (ADR-0011). The check cannot see a collection that holds
+  - The indexer refuses a BM25-only ingest into a manifest-bound collection
+    with `ConfigurationError` (ADR-0011). The check cannot see a collection that holds
     vectors but never had a manifest written; the CLI cannot reach that state.
 - **Total ingest size is unbounded.** Single files cap at 10 MiB
   (`DEFAULT_MAX_BYTES`); nothing caps file count or total bytes for a directory
   run.
-- **A UTF-8 BOM is not stripped.** The first chunk, and citations resolved from
+- **groundkit does not strip a UTF-8 BOM.** The first chunk, and citations resolved from
   it, contain U+FEFF. Offsets stay correct. Cosmetic.
-- **A `source` key in `Document.metadata` is overwritten silently.** The
-  chunker writes `document.source` over it, by design, so a read-back-and-
+- **The chunker silently overwrites a `source` key in `Document.metadata`.**
+  It writes `document.source` over it, by design, so a read-back-and-
   re-ingest round trip does not error. A caller who stores their own `source`
   key loses it with no warning. Chunk metadata also keeps an ingest-time copy of
   `source`. Retrieval ignores it (ADR-0006), so it cannot produce a wrong
@@ -100,32 +100,33 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   `grk ingest` against a collection the service is writing to can surface as a
   5xx that would succeed on a second try. Retry it.
 - **Two first-time opens of case-only-different collection names can both pass
-  the case-alias guard.** If `Alpha` and `alpha` are created at the same
-  instant, both scan an empty directory and both proceed. The sequential case
-  is refused. On a case-sensitive filesystem you end up with both files, which
-  collide when the directory is later opened on a case-insensitive one. On a
+  the case-alias guard.** If two opens create `Alpha` and `alpha` at the
+  same instant, both scan an empty directory and both proceed. The guard refuses
+  the sequential case. On a case-sensitive filesystem you end up with both files,
+  which collide when someone later opens the directory on a case-insensitive one. On a
   case-insensitive filesystem the second open is expected to land on the first
   store, which is the cross-collection leak the guard prevents. It matters only
   if several processes ingest into one index directory at once. Closing it needs
   an atomic name reservation, which is its own design decision.
   **Partly validated:** on Linux, a strict `xfail` test
   (`test_concurrent_first_opens_of_case_only_names_admit_only_one`) reproduces
-  the race and fails the suite once it is fixed. The case-insensitive outcome is
-  reasoned from the code, not observed; CI runs `ubuntu-latest` only. Run any
+  the race and fails the suite once it is fixed. The case-insensitive outcome comes
+  from reading the code, not from a run; CI runs `ubuntu-latest` only. Run any
   fix on macOS or Windows before closing this entry.
 
 ### URL ingestion
 
-- **An empty URL response is refused, not treated as a deletion.** An emptied
+- **The URL loader refuses an empty response rather than treating it as a
+  deletion.** An emptied
   local file loads as `[]` and the indexer prunes its stored document. A fetched
-  page that decodes or extracts to no text is an `IngestionError`, and any
-  stored copy is kept. There is no per-document delete command to drop a URL
+  page that decodes or extracts to no text is an `IngestionError`, and the
+  index keeps any stored copy. There is no per-document delete command to drop a URL
   document.
-- **A credential in a URL is refused by parameter name, and the name list is not
-  exhaustive.** Userinfo (`user:pass@host`) is always refused. The URL is stored
-  verbatim as `Document.source`, so a credential under a name not in
-  `url_safety.CREDENTIAL_QUERY_PARAMS` is persisted into SQLite, every result
-  and citation, and the ingest log. `code` and `state` are deliberately absent
+- **The URL loader refuses a credential in a URL by parameter name, and the name
+  list is not exhaustive.** It always refuses userinfo (`user:pass@host`).
+  `Document.source` holds the URL verbatim, so a credential under a name not in
+  `url_safety.CREDENTIAL_QUERY_PARAMS` lands in SQLite, every result and
+  citation, and the ingest log. `code` and `state` are deliberately absent
   because they are ordinary values in many URLs. The check covers the query
   (split on `&` and `;`), the fragment and `;` path parameters; in the last two
   only a `name=value` pair counts. Redacting instead is not possible without
@@ -134,22 +135,22 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
 - **The fetch timeout bounds the network exchange, not everything `load()`
   does.** DNS resolution before the fetch and the snapshot write after it sit
   outside `timeout_seconds`. HTML extraction also runs after the fetch, in a
-  thread that cannot be cancelled. On CPython 3.11.9 and 3.12.7, a 25 KB body of
+  thread that nothing can cancel. On CPython 3.11.9 and 3.12.7, a 25 KB body of
   repeated `<a ` took about 12 seconds to parse, and larger bodies take minutes;
   3.13.13 parsed the same body in 0.01 s. Run URL ingest on a current
   interpreter patch release. Bounding extraction properly needs a killable
-  worker process, which is not built.
+  worker process, which does not exist yet.
 - **The fetched body is held whole in memory.** The size cap, not streaming,
-  bounds it, because a body past `DEFAULT_MAX_BYTES` is refused rather than
-  truncated, and a truncated read would give offsets into a partial document.
+  bounds it, because the loader refuses a body past `DEFAULT_MAX_BYTES` rather
+  than truncating it, and a truncated read would give offsets into a partial document.
   The snapshot and scratch writes run off the event loop.
 - **Snapshot cleanup is per document; collection-level deletion does not
-  exist.** A snapshot is removed when its document is skipped as unchanged,
-  replaced, deleted or pruned (ADR-0023). Nothing deletes a whole collection, so
+  exist.** The indexer removes a document's snapshot when it skips the document
+  as unchanged or replaces, deletes or prunes it (ADR-0023). Nothing deletes a whole collection, so
   removing one means a manual `rm` of `<collection>.sqlite3`,
   `<collection>.lance` and `<collection>.snapshots/`. Cleanup is best-effort: a
-  snapshot that cannot be unlinked (permissions, a Windows share violation) is a
-  logged warning, the next ingest of that source retries it, and there is no
+  snapshot the indexer cannot unlink (permissions, a Windows share violation) is
+  a logged warning, the next ingest of that source retries it, and there is no
   `grk gc`. A backup must cover all three artifacts; a restore from the
   `.sqlite3` alone cannot verify a `snapshot` citation.
 - **On Windows the snapshot symlink guard is a no-op.** `O_NOFOLLOW` does not
@@ -176,14 +177,14 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   is open across an ingest.** A retriever is an `open()`-time snapshot. Dense
   search widens its fetch (up to `_MAX_SNAPSHOT_FETCH_ATTEMPTS`) to backfill hits
   from documents ingested after `open()`. If enough new content still outranks
-  the eligible chunks, the list is returned short and a warning is logged.
-  Reopening clears it. A collection that gains its embedding manifest after
-  `open()` is treated as unbound, so `dense` and `hybrid` are refused until
+  the eligible chunks, the retriever returns the list short and logs a warning.
+  Reopening clears it. The retriever treats a collection that gains its embedding
+  manifest after `open()` as unbound and refuses `dense` and `hybrid` until
   reopen. BM25 has no such gap: the stale index has no representation of new
   content at all. The service reopens automatically when it sees a newer ingest
   (ADR-0013).
 - **A document record is read once per search.** A document deleted between two
-  hits on it inside one `search` call is still resolved from the earlier read.
+  hits on it inside one `search` call still resolves from the earlier read.
   Fail-closed behaviour across searches is unaffected.
 - **Metadata filtering is equality-only, and nothing exposes it.** A filter
   matches when every key/value pair is present and equal: no ranges, negation or
@@ -194,8 +195,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   are the partitioning mechanism. Wiring a filter would need its own ADR for key
   count, length and charset bounds.
 - **A filtered dense search costs O(corpus).** Metadata is one JSON blob, not
-  columns, and caller-controlled values are kept out of LanceDB `WHERE`
-  predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole
+  columns, and the store keeps caller-controlled values out of LanceDB
+  `WHERE` predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole
   table and filters in Python. Unfiltered search stays a top-k vector query.
 - **BM25 rebuilds in memory when a retriever opens**, an O(corpus) startup
   cost accepted under ADR-0002's revisit trigger.
@@ -212,21 +213,22 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   the rebuild count stays low and does not rise with the number of changed
   documents, but each rebuild's cost grows with the corpus. At the larger corpus
   measured, the ingest window's rebuilds cost more wall time than the ingest, and
-  request throughput fell because waiters are never served stale. The reading is
-  one machine and two corpus sizes. The incremental remedy was withdrawn
-  (ADR-0027). Persisted postings is what the reading indicates, but it reverses
+  request throughput fell because the service never serves a waiter stale results. The reading is
+  one machine and two corpus sizes. ADR-0027 withdrew the incremental
+  remedy. Persisted postings is what the reading indicates, but it reverses
   ADR-0002's choice that SQLite is the sole durable truth and needs its own
   decision (`BACKLOG.md` GK-033).
 - **The rebuild counters are process-local.** `index_status` reports
   `retriever_acquires`, `retriever_rebuilds`, `rebuild_seconds_total` and
-  `last_rebuild_seconds` (ADR-0026). They are not persisted, so a restart or an
+  `last_rebuild_seconds` (ADR-0026). Nothing persists them, so a restart or an
   LRU eviction of the collection runtime resets them to zero, which means "no
   data", not "no rebuilds". Nothing aggregates them across processes.
 - **The cross-encoder reranker is not part of `grk search`.** It is reachable
   through `grk eval --rerank` and through the service (`grk serve --rerank`, then
   `rerank: true` per request); `Retriever.search` and `grk search` never call it
-  (ADR-0012 decision 2), and `SearchMode` stays `bm25 | dense | hybrid`. Candidate
-  depth is over-fetched to `MAX_TOP_K` and truncated to `top_k` after reranking,
+  (ADR-0012 decision 2), and `SearchMode` stays `bm25 | dense | hybrid`. The rerank
+  path over-fetches candidates to `MAX_TOP_K` and truncates to `top_k` after
+  reranking,
   so a reranker cannot recover a document the upstream stage never retrieved.
 - **A reranked hybrid search returns a ranking `--mode hybrid` never produces.**
   RRF is not depth-invariant: it sums `1/(rrf_k + rank)` over the rankings a
@@ -243,8 +245,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
 
 ## Citations and verification
 
-- **`search` results are not verified against their sources; `fetch_chunk` is
-  the step that verifies.** `search` returns the indexed text, because verifying
+- **`search` does not verify its results against their sources; `fetch_chunk`
+  is the step that verifies.** `search` returns the indexed text, because verifying
   every hit would cost one file read per result per query. `fetch_chunk` and
   `verify_citation` re-read the cited span and byte-compare it to the indexed
   chunk, which catches a same-length in-place edit, and report `verified`,
@@ -253,10 +255,10 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   it detects drift only by length.
 - **Verification is a point-in-time check.** It describes the file as of the
   read; nothing stops an edit a moment later. A stored checksum would not change
-  that and is deliberately not added, because the expected text is always
+  that, and groundkit deliberately does not add one, because the expected text is always
   available to compare byte for byte.
 - **A verified citation checks the passage against its source.** It does not
-  check that an AI's answer is supported by the passage. The advisory judge (see
+  check that the passage supports an AI's answer. The advisory judge (see
   "LLM features") is the only check on that.
 
 ## Service and network exposure
@@ -280,23 +282,23 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
     the port at the first colon. An address literal is never a DNS answer.
   - The MCP matcher's port wildcard admits a non-numeric port, such as
     `localhost:evil.com`. A browser cannot be made to send one.
-  - Matching is case-sensitive and does not strip a trailing root dot, so
-    `LOCALHOST` and `localhost.` are refused (400 REST, 421 MCP). The trigger to
+  - Matching is case-sensitive and does not strip a trailing root dot, so the
+    service refuses `LOCALHOST` and `localhost.` (400 REST, 421 MCP). The trigger to
     fix it is a real client that cannot be configured around it.
-  - A hostname `--host` is resolved twice (once to derive the allow-list, once to
-    bind) and the answers can differ. The dangerous direction needs control of
-    DNS for the operator's own bind name plus `--allow-remote-access`. Address
-    literals, including the default bind, are never resolved.
-  - `--host ''` is classified by resolving the empty string, which differs by
-    platform. On Windows the allow-list is correctly unrestricted; on glibc the
+  - `grk serve` resolves a hostname `--host` twice (once to derive the
+    allow-list, once to bind), and the answers can differ. The dangerous direction needs control of
+    DNS for the operator's own bind name plus `--allow-remote-access`. It never
+    resolves address literals, including the default bind.
+  - `grk serve` classifies `--host ''` by resolving the empty string, which
+    differs by platform. On Windows the allow-list is correctly unrestricted; on glibc the
     fail-closed branch makes it loopback-only on an all-interfaces bind, refusing
     legitimate clients. It needs `--allow-remote-access` either way.
 - **`grk serve` bounds concurrent corpus-scale work; it does not rate-limit.**
   `search` and `index_status` share a semaphore of
   `service.tools.MAX_CONCURRENT_CORPUS_SCANS`. It counts concurrent operations,
   not requests per caller per interval, so a client that waits for each response
-  is unbounded and nothing attributes load to a caller. Waiters queue rather than
-  being shed, so overload shows as latency and a slow corpus looks like a busy
+  is unbounded and nothing attributes load to a caller. The semaphore queues waiters
+  rather than shedding them, so overload shows as latency and a slow corpus looks like a busy
   server. `cli.SERVE_MAX_CONNECTIONS` (uvicorn's `limit_concurrency`) is a
   separate, generous bound on connections only. uvicorn counts connections
   server-wide, idle keep-alive included, and a trip answers 503 on every route
@@ -312,19 +314,19 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
 - **`index_status.dense_search_available` is configuration plus manifest, not a
   probe.** It is true when the collection is manifest-bound and the service was
   started with a dense path. It does not open the vector store, so a bound
-  collection whose `.lance` directory was deleted still reports `true`; only a
+  collection whose `.lance` directory someone deleted still reports `true`; only a
   `search` attempt reveals it (and fails closed).
 - **A missing `chunk_id` returns 400, not 404.** `handle_fetch_chunk` raises
   `ConfigurationError`; telling it apart from an invalid collection name needs a
-  new exception type (ADR-0014 decision 9) or message matching, and neither is
-  taken. A non-existent collection does return not-found.
+  new exception type (ADR-0014 decision 9) or message matching, and the code
+  uses neither. A non-existent collection does return not-found.
 - **Outbound DNS rebinding is not closed.** The answer can change between
   `url_safety`'s resolution and httpx's own connect-time resolution. Closing it
   needs connections pinned to the validated address with the original host kept
-  in `Host` and SNI, which is not built (ADR-0014 Consequences). It applies to
+  in `Host` and SNI, which does not exist (ADR-0014 Consequences). It applies to
   cloud embedding endpoints and to URL ingestion.
-- **The proxy bypass is not closed.** `trust_env=False` was rejected because it
-  also disables `SSL_CERT_FILE` and `.netrc`, which operators need. The threat
+- **The proxy bypass is not closed.** The project rejected `trust_env=False` because
+  it also disables `SSL_CERT_FILE` and `.netrc`, which operators need. The threat
   model is operator misconfiguration, not a hostile operator.
 
 ## LLM features (`grk answer`, rewrite, judge)
@@ -335,7 +337,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   request into a value from another). The default patterns match structural
   values only: emails, E.164/US phone shapes, IPv4 addresses, long secret-shaped
   tokens. **No person-name pattern ships**, because name detection by regex is
-  unreliable; names are redacted only through configured patterns.
+  unreliable; only configured patterns redact names.
   - The **embedding** boundary is not redacted, by design (ADR-0017 decision 5):
     redaction tokens depend on encounter order, a vector over redacted text stops
     describing the stored chunk, and `CollectionManifest` records nothing about
@@ -343,33 +345,34 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   - Text that already contains a token-shaped substring such as `[EMAIL_1]` is
     indistinguishable from a real token, so `restore()` corrupts it. Tested,
     unfixed.
-- **Truncated model output is only partly detected** (ADR-0017 decision 1).
+- **groundkit detects truncated model output only in part** (ADR-0017
+  decision 1).
   Truncated JSON fails to parse, and an answer cut before its last `[n]` marker
-  fails the uncited-answer rule, but a cut that removes only a trailing sentence
-  from an otherwise well-formed cited answer is not detected.
+  fails the uncited-answer rule, but nothing detects a cut that removes only a
+  trailing sentence from an otherwise well-formed cited answer.
 - **There is no spend cap or token accounting** for chat providers.
 - **`grk answer` is CLI-only; synthesis is off the service surface (ADR-0019).**
   Synthesis adds cost and egress amplification that a loopback bind does not
   bound. agentic-evalkit can grade groundkit's retrieval through the HTTP/MCP
   `ExecutionTarget` boundary, but not its generative half.
 - **Prompt-injection defence is structural only.** Retrieved content passes
-  through `sanitize_content` (`providers/context_assembly.py`): delimiter-tag
-  forgery is neutralised, control characters are stripped, lines are
-  quote-prefixed. Instruction-like phrasing survives verbatim inside the quoting,
+  through `sanitize_content` (`providers/context_assembly.py`): it neutralises
+  delimiter-tag forgery, strips control characters and quote-prefixes each
+  line. Instruction-like phrasing survives verbatim inside the quoting,
   so this raises the bar against naive smuggling and is not a guarantee a model
   treats the content as inert. The ported `TokenBudgetAssembler` and
   `frame_content` are available but unwired.
 - **Citation-marker parsing is naive.** Every `[n]` in a completion counts as a
-  marker, including bracketed numbers inside echoed source text; the two cannot
-  be told apart reliably from text alone. Redaction tokens cannot collide with
+  marker, including bracketed numbers inside echoed source text; text alone cannot
+  reliably tell the two apart. Redaction tokens cannot collide with
   markers (the marker regex is digits-only).
 - **Query rewrite is reachable only through `grk answer --rewrite`, and no eval
   number measures it.** Its effect on retrieval quality is unquantified. A
   rewrite failure is a typed error, never a silent fallback to the original
   query.
 - **The faithfulness judge is advisory and uncalibrated.** Verdicts gate nothing
-  and never affect the exit code. Malformed or incoherent model output is a
-  `JudgeError`, never coerced. No human-labelled verdict set exists, the
+  and never affect the exit code. The judge raises `JudgeError` on malformed or
+  incoherent model output and never coerces it. No human-labelled verdict set exists, the
   calibration procedure needed before it could gate is in the `providers/judge.py`
   module docstring, and `ci.yml` never runs the judge.
 
@@ -381,7 +384,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   fusion improving on BM25 with no metric regressing, and a BM25-input rerank
   stage improving on the baseline. The fusion-input rerank delta supports no
   conclusion: it is confounded (below) and sits within a small number of query
-  flips. Values live in generated artifacts and are never restated in docs.
+  flips. Values live in generated artifacts, and the docs never restate them.
   `eval-gated.yml` (Mondays 06:00 UTC) and `rerank-gated.yml` (Mondays 06:30 UTC)
   re-measure weekly, plus on a PR label or manual run; `ci.yml` never runs them.
   The offline BM25 baseline has a per-PR floor (`evals/bm25-floor.json`, checked
@@ -403,13 +406,13 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   as reported.
 - **Latency percentiles come from a small sample.** There is one measurement per
   judgment, so p95 and p99 are order-of-magnitude indicators. With rerank, p99 is
-  the sample maximum and is dominated by the one-time cross-encoder model load,
+  the sample maximum, and the one-time cross-encoder model load dominates it,
   not steady-state inference. On the gated run `recall@10` also reached its
   ceiling on the rerank stage, so on this corpus it cannot discriminate a better
   reranker.
 - **`run_eval` requires a disposable vector store.** It must be empty
-  (`ConfigurationError` otherwise) and every vector the run writes is deleted on
-  exit, including on failure, because stranded vectors make a live collection's
+  (`ConfigurationError` otherwise) and `run_eval` deletes every vector the run
+  writes on exit, including on failure, because stranded vectors make a live collection's
   dense searches fail closed. The gap: `Indexer` commits SQLite last, so a crash
   part-way through ingest can leave the in-flight document's vectors in a store
   SQLite never recorded, and the purge, which enumerates documents through
@@ -426,7 +429,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   asserts fixture correctness: the documents genuinely contain injection-styled
   text and retrieval returns it verbatim like any other content. A passing
   adversarial test is not a claim that groundkit resists prompt injection.
-- **nDCG's ideal ranking is inflated by boundary-straddling gold quotes.** A gold
+- **Boundary-straddling gold quotes inflate nDCG's ideal ranking.** A gold
   quote that spans a chunk boundary resolves to two relevant chunks, so a
   retriever that finds the answer through either half cannot reach 1.0. SPEC.md
   §6 specifies `min(|gold|, 10)` with no span/chunk distinction. recall@k is a
@@ -449,13 +452,13 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
   adapt cleanly.
 - **The BEIR adapter refuses Windows-reserved names and case-colliding ids on
   every platform**, not only where the collision is real, so a corpus adapts
-  identically on any machine. A legitimate id can be rejected on a platform where
-  it would have worked.
+  identically on any machine. The adapter can reject a legitimate id on a platform
+  where it would have worked.
 
 ## Deployment (container, Kubernetes, Terraform)
 
-`infra/README.md` is the status board for what was run, with dated rows. Every
-path was exercised at least once, but the scopes below are narrower than a green
+`infra/README.md` is the status board for what has run, with dated rows. Every
+path has run at least once, but the scopes below are narrower than a green
 row suggests.
 
 - **A container cannot enforce the loopback bind.** Inside a container a process
@@ -466,14 +469,14 @@ row suggests.
   8765:8765` and `--network host` publish an unauthenticated, content-bearing
   surface on every host interface, and the image cannot tell them from the safe
   case. `Host` validation is off in a container for the same reason.
-- **No groundkit image is published to any registry.** The image reference in
+- **No registry hosts a groundkit image.** The image reference in
   `deployment.yaml` is a placeholder that will not pull, and the Terraform
   module's `container_image` has no default.
-- **The compose loopback binding was verified from the host only.** A control
-  container published on `0.0.0.0` answered on the host's LAN address while the
-  service published on `127.0.0.1` was refused there. The check ADR-0021
-  decision 1 names, a connection attempt from a different host, was attempted
-  and could not complete because of the network available. "The bind is correct"
+- **The compose loopback check ran from the host only.** A control container
+  published on `0.0.0.0` answered on the host's LAN address, while the same
+  address refused connections to the service published on `127.0.0.1`.
+  The check ADR-0021 decision 1 names, a connection attempt from a different
+  host, could not complete on the network available. "The bind is correct"
   and "no external host was ever refused" are different claims; only the first is
   demonstrated.
 - **The Kubernetes run was single-node.** The documented sequence ran end to end
@@ -518,8 +521,8 @@ row suggests.
   replacement and nothing more: no snapshot schedule, no DLM policy (SPEC.md §7
   makes backup scope and retention product decisions owed before any deployment
   beyond one user's machine). Every AMI or instance-type change is downtime.
-  `instance_type` is validated against x86_64, so a Graviton type is refused at
-  `plan`; arm64 needs a multi-architecture image build.
+  A validation rule limits `instance_type` to x86_64, so `plan` refuses a Graviton
+  type; arm64 needs a multi-architecture image build.
 - **The Terraform module needs outbound HTTPS at boot, so a private subnet needs
   NAT.** Bootstrap installs docker from Amazon Linux's CDN and pulls the image.
   `create_ssm_vpc_endpoints` carries only the Session Manager control channel, so
@@ -532,16 +535,16 @@ row suggests.
   module builds (ADR-0020 decision 3). A default VPC that is all-public with no
   NAT does not satisfy the requirement: `associate_public_ip_address` is pinned
   `false`, so the apply succeeds and bootstrap then fails at `dnf install`.
-- **Embedding egress in Terraform is derived, and two endpoint forms are refused
-  at `plan`.** The standing egress rule is TCP 443, and `embedding_base_url` adds
+- **The module derives embedding egress in Terraform, and `plan` refuses two
+  endpoint forms.** The standing egress rule is TCP 443, and `embedding_base_url` adds
   a rule for its own port when that is not 443 (Ollama listens on 11434). A DNS
   name cannot become a CIDR at plan time and needs `embedding_egress_cidr`. An
   IPv6 endpoint is unsupported at any port, because the module writes `cidr_ipv4`
   rules only.
-- **Some Terraform inputs are restricted to character classes** because they are
-  written into files on the instance. `container_image`, `embedding_base_url` and
+- **The module limits some Terraform inputs to character classes** because
+  bootstrap writes them into files on the instance. `container_image`, `embedding_base_url` and
   `collection` exclude the single quote, `$`, backticks, backslashes and
-  whitespace. A legitimate value outside those classes is rejected at `plan`.
+  whitespace. `plan` rejects a legitimate value outside those classes.
   `data_volume_type` accepts only `gp3` and `gp2`: `io1`/`io2` need an `iops`
   argument the module does not set, and `st1`/`sc1` have a 125 GiB minimum the
   default size violates.
@@ -549,8 +552,9 @@ row suggests.
   never executed.** `terraform validate` does not evaluate a precondition and
   `terraform console` cannot reach one, so nothing offline can. CI checks the
   state they reject, not the rejection (`infra/terraform/aws-ec2/README.md`). The
-  `instance_type` refusal is a variable `validation` and is checked directly.
-- **The Terraform apply was proved once, with a narrow scope:** one real AWS
+  `instance_type` refusal is a variable `validation`, which `terraform console`
+  can check directly.
+- **The Terraform apply has run once, with a narrow scope:** one real AWS
   account and region, BM25-only, without SSM VPC endpoints. It needed a NAT
   gateway and route table created outside the module.
 
@@ -560,7 +564,7 @@ row suggests.
   `opentelemetry-api` (a base dependency) spans are non-recording. Installing the
   `otel` extra and setting `OTEL_*` is not enough on its own: the CLI calls
   `telemetry.configure_tracing()`, and a library embedder must call it too.
-- **Spans were verified against a live Jaeger in one session** for ingest,
+- **One session checked spans against a live Jaeger** for ingest,
   retrieve and synthesize, with the attribute allowlist holding (no query text,
   source path or content). The synthesize check used the host's Ollama, because
   the compose stack's own `ollama` volume holds only the embedding model.
@@ -582,7 +586,7 @@ These do not change what a user sees; they are traps for whoever edits the code.
   in `retrieval/rerank.py` become unused when it resolves (both codes carry
   `unused-ignore` as a mitigation). No CI job runs mypy with the extra installed,
   so this class of failure surfaces only locally.
-- `Chunk.content_hash` is recomputed on every access, deliberately. Caching it
+- `Chunk.content_hash` recomputes on every access, deliberately. Caching it
   with `functools.cached_property` would unfreeze the model, because pydantic's
   `__setattr__` special-cases `cached_property` before it consults `frozen`.
   `TestChunk::test_content_hash_cannot_be_decoupled_from_content_by_assignment`
@@ -606,6 +610,6 @@ These do not change what a user sees; they are traps for whoever edits the code.
 - GraphRAG.
 - Broad vector-DB support. LanceDB (dense) and SQLite (metadata) sit behind
   interfaces; pgvector is a designed-for extension point, not a v1 feature.
-- A semantic key-value memory store. ARP's `memory.py` was dropped (ADR-0001):
+- A semantic key-value memory store. ADR-0001 dropped ARP's `memory.py`:
   its in-process key map is non-durable even over a persistent store.
 - LLM-based reranking. Rerank is a local, non-LLM cross-encoder only.

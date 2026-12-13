@@ -2,7 +2,7 @@
 
 This page is for running groundkit as a shared service that other people or programs
 can reach, not as a command-line tool on one laptop. If that is not you, skip it.
-Nothing here is needed for normal use, because `grk ingest`, `grk search`, `grk serve`
+Normal use needs none of this, because `grk ingest`, `grk search`, `grk serve`
 and `grk serve-mcp` all run on a laptop with no container runtime and no credentials.
 
 If you read one thing here, read the next section. **This service has no login and no
@@ -31,7 +31,7 @@ refuses a non-loopback `--host` unless you pass `--allow-remote-access`, which d
 who can open a connection. When the bind stays private, the service also validates the
 `Host` header on both transports
 ([ADR-0024](../adr/ADR-0024-host-header-validation-on-both-transports.md)), which decides
-which requests are answered once a connection exists. The second closes a path the bind
+which requests get an answer once a connection exists. The second closes a path the bind
 never did: a page on any site you visit can point its own hostname at `127.0.0.1` with a
 short-TTL DNS answer, and your browser then talks to the service as same-origin and
 reads every response. The packet arrives from loopback, so only the `Host` header
@@ -41,8 +41,8 @@ Neither control is authentication. Whether the second one is on depends on wheth
 bind is *routable*, not on how you typed it.
 
 - `grk serve --host localhost --allow-remote-access` resolves to loopback, so
-  validation stays on. The flag is required because a hostname is not an address
-  literal and cannot be classified without a resolver.
+  validation stays on. You need the flag because a hostname is not an address
+  literal, and only a resolver can classify it.
 - `--host 127.0.0.2` stays on, and the allow-list names that address.
 - `--host 0.0.0.0 --allow-remote-access` turns it off, deliberately. Once the port is
   routable, a `Host` check stops nobody who could not already connect, and a restrictive
@@ -80,7 +80,7 @@ interface of the host.
 ## The container image
 
 Every option below runs this image. It is a multi-stage build from the repository
-root, so the shipped image holds only what is needed to run, and it runs as a fixed
+root, so the shipped image holds only what it needs to run, and it runs as a fixed
 non-root uid (`10001`) on a read-only root filesystem. The uid is part of the image's public
 contract: a Kubernetes `runAsUser`, a Docker named volume's inherited ownership and a
 host bind mount must all name the same identity.
@@ -95,8 +95,8 @@ Each of the three paths gets a different mode.
 
 The third row matters. [Known limitations](../limitations.md) records that "read-only
 does not mean the process writes no bytes". What the read-only mount protects is the
-corpus, because the documents every citation resolves against cannot be written by the
-serving process, and the kernel enforces that rather than Python. The index directory stays
+corpus, because the serving process cannot write the documents every citation resolves
+against, and the kernel enforces that rather than Python. The index directory stays
 writable, and no mount flag changes that while the store is in WAL mode
 ([ADR-0002](../adr/ADR-0002-index-persistence.md)).
 
@@ -114,8 +114,8 @@ One detail looks like a hole in the SSRF guard (the check that stops groundkit b
 tricked into fetching an address it should not). The service reaches Ollama at
 `http://ollama:11434`, which resolves to a private RFC1918 bridge address, not loopback.
 That works because `OllamaEmbedder` sets `_allow_private_endpoint` as a **class
-attribute** scoped to that one provider (ADR-0014 decision 10), not because the guard is
-relaxed. An OpenAI-compatible endpoint pointed at a private address is still refused.
+attribute** scoped to that one provider (ADR-0014 decision 10), not because anyone relaxed
+the guard. The guard still refuses an OpenAI-compatible endpoint pointed at a private address.
 
 ### Traces: instrumented and verified
 
@@ -132,7 +132,7 @@ What a span may carry is an allowlist, not a denylist
 decision 3). A span holds the collection, mode, counts, latency and a typed failure
 code, and never query text, chunk content, citation spans, absolute source paths or
 metadata-filter values. That rule is stricter than the one for logs, because a span
-attribute is built to leave the process.
+attribute exists to leave the process.
 
 ## Kubernetes
 
@@ -153,8 +153,8 @@ because a kustomize `images:` transformer rewrites only its own kustomization's
 resources. Applied loose, the Job kept the unpublished placeholder image and ended in
 `ImagePullBackOff`. **Set the image in both places.**
 
-**Delete the ingest Job before re-applying it.** `apply` over a completed Job is
-accepted but creates no pod, so a following `wait --for=condition=complete` returns
+**Delete the ingest Job before re-applying it.** Kubernetes accepts `apply` over a
+completed Job but creates no pod, so a following `wait --for=condition=complete` returns
 immediately against the previous run. Until `ttlSecondsAfterFinished` collects the Job,
 re-ingesting after copying new documents reports success having done nothing.
 
@@ -177,7 +177,7 @@ filesystem, which rules out every serverless-container-plus-managed-filesystem o
 
 The rest of this section is for whoever runs `terraform apply`. Skip to
 [Verification status](#verification-status) if you only need the shape of the guarantee.
-Two of these five details are refused at `plan`, and the other three otherwise show up
+`plan` refuses two of these five details, and the other three otherwise show up
 only after a clean apply, as an instance that boots and looks healthy but serves
 nothing.
 
@@ -187,19 +187,19 @@ nothing.
   an instance you can open a session to and no service running on it.
 - The dense path needs its own egress rule, and the module derives one. Ollama listens
   on 11434 and the standing egress rule is 443, so `embedding_base_url` also produces a
-  rule scoped to that endpoint. A DNS-name host on a non-443 port cannot be
-  resolved to a CIDR at plan time and needs `embedding_egress_cidr`. An IPv6 endpoint is
-  refused at any port, because every rule the module writes is `cidr_ipv4`. Both fail at
+  rule scoped to that endpoint. The module cannot resolve a DNS-name host on a
+  non-443 port to a CIDR at plan time, so that host needs `embedding_egress_cidr`. `plan` refuses
+  an IPv6 endpoint at any port, because every rule the module writes is `cidr_ipv4`. Both fail at
   `plan` with the reason, rather than as an embed call that times out on a deployment
   that applied cleanly.
-- The deployment is x86_64, so `instance_type` is validated. The AMI filter and the
-  single-architecture image both need it, and a Graviton type is refused at `plan`.
+- The deployment is x86_64, so the module validates `instance_type`. The AMI filter and
+  the single-architecture image both need it, and `plan` refuses a Graviton type.
   Supporting arm64 is a multi-architecture image build.
-- A private ECR image is detected and authenticated. When `container_image` matches
+- The module detects and authenticates a private ECR image. When `container_image` matches
   the private-ECR host pattern (including `.amazonaws.com.cn`), the role gains
   `AmazonEC2ContainerRegistryReadOnly` and bootstrap runs `docker login`; otherwise
-  neither happens. An unauthenticated pull of a private image ends bootstrap before the
-  service unit is written, and the instance then looks healthy while serving nothing.
+  neither happens. An unauthenticated pull of a private image ends bootstrap before it
+  writes the service unit, and the instance then looks healthy while serving nothing.
 - The service requires its data mount, not merely ordering after it. The fstab entry
   uses `nofail` on purpose, because there is no SSH ingress and an instance stuck in
   emergency mode would be unreachable, so a reboot without the EBS volume still boots.
@@ -216,13 +216,13 @@ deployment.
 
 ## Verification status
 
-Each IaC path has been run at least once, and the table in `infra/README.md` carries a
+Each IaC path has run at least once, and the table in `infra/README.md` carries a
 dated row for every path above. It covers the Terraform `fmt`, `validate` and template
 rendering, the compose file's parse, a real `docker compose up`
 with an ingested search served over the loopback publish, a Kubernetes `apply -k`
 reaching Ready, and a Terraform `plan` and `apply` against a real AWS account. Several
-rows carry a scope note rather than a blanket pass (the multi-node `ReadWriteOnce` path
-is called out as unverified), so read the notes before treating a green row as broader
+rows carry a scope note rather than a blanket pass (one marks the multi-node
+`ReadWriteOnce` path as unverified), so read the notes before treating a green row as broader
 than it is. That table is the authority, and only someone who ran the step updates it.
 
 ## Next
