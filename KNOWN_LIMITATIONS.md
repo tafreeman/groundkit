@@ -76,9 +76,10 @@ file describes the `main` branch. The latest PyPI release is 0.2.1
     SQLite, so they cannot reach them. Recovery is deleting and rebuilding the
     collection. Closing the gap needs a two-phase commit that
     `MetadataStoreProtocol` does not expose.
-  - The indexer logs a mismatch between vectors deleted and chunks deleted and
-    shows it in `IndexReport` rather than raising it, because a BM25-to-dense upgrade legitimately
-    deletes chunks and zero vectors.
+  - The indexer logs a mismatch between vectors deleted and chunks deleted as a
+    warning rather than raising it, because a BM25-to-dense upgrade legitimately
+    deletes chunks and zero vectors. `IndexReport` carries only the run's
+    `vectors_deleted` total, so the warning is the only record of a mismatch.
   - The indexer refuses a BM25-only ingest into a manifest-bound collection
     with `ConfigurationError` (ADR-0011). The check cannot see a collection that holds
     vectors but never had a manifest written; the CLI cannot reach that state.
