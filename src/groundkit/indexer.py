@@ -815,6 +815,12 @@ class Indexer:
         URL sources are never candidates: they are not files, so a directory
         walk can neither find nor miss them.
 
+        A source whose file still exists is never pruned, whatever the walk
+        filters were: the walk skips hidden directories and files outside the
+        loader's extensions, so "not in ``files``" does not mean "gone". Only
+        a source the walk did not return *and* that is absent from disk is
+        deleted (GK-01).
+
         Args:
             root: The directory just walked — the prune scope. A stored
                 document is only a deletion candidate when its source
@@ -846,6 +852,8 @@ class Indexer:
             if _is_url_source(source):
                 continue
             if source in current or not is_within_base(source, root):
+                continue
+            if await asyncio.to_thread(os.path.exists, source):
                 continue
             _, vectors = await self._delete_document_everywhere(document_id)
             pruned += 1
