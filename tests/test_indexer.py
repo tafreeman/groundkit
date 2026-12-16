@@ -1798,3 +1798,92 @@ def test_loader_failure_on_an_unparseable_url_is_still_wrapped(tmp_path: Path) -
             await store.close()
 
     assert asyncio.run(run()) == "Loader failed for '<unparseable URL>': boom"
+
+
+def test_directory_sweep_keeps_source_the_walk_skips_as_hidden(tmp_path: Path) -> None:
+    """GK-01: a file ingested explicitly from a hidden directory must survive a
+    later directory sweep of an ancestor. The walk skips dot-directories, so the
+    file is absent from its result, but it still exists on disk — it is not
+    "missing", and pruning it deleted a live document.
+    """
+    docs = tmp_path / "docs"
+    (docs / ".notes").mkdir(parents=True)
+    hidden = docs / ".notes" / "a.md"
+    hidden.write_text("Hidden notes about zebra crossings.", encoding="utf-8")
+    (docs / "visible.md").write_text("Visible text about giraffes.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs))
+            await indexer.index_source(str(hidden))
+            report = await indexer.index_directory(str(docs))
+            assert report.documents_pruned == 0
+            sources = list((await store.get_document_sources()).values())
+            assert any(s.endswith("a.md") for s in sources)
+            assert any("zebra" in c.content for c in await store.get_chunks())
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_directory_sweep_keeps_source_with_extension_the_walk_skips(tmp_path: Path) -> None:
+    """GK-01, second trigger: a source ingested by a loader that accepts an
+    extension the sweeping loader does not must survive the sweep while its
+    file exists.
+    """
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    odd = docs / "notes.log"
+    odd.write_text("Log style notes about okapi.", encoding="utf-8")
+    (docs / "visible.md").write_text("Visible text about giraffes.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            wide = Indexer(store, FileLoader(allowed_base_dir=docs, extensions=(".md", ".log")))
+            await wide.index_source(str(odd))
+            narrow = Indexer(store, FileLoader(allowed_base_dir=docs, extensions=(".md",)))
+            report = await narrow.index_directory(str(docs))
+            assert report.documents_pruned == 0
+            assert any("okapi" in c.content for c in await store.get_chunks())
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_directory_sweep_still_prunes_deleted_hidden_source_and_vectors(tmp_path: Path) -> None:
+    """GK-01 guard: a source the walk skips is still pruned once its file is
+    really gone, and its vectors go with it (ADR-0004 decision 6).
+    """
+    docs = tmp_path / "docs"
+    (docs / ".notes").mkdir(parents=True)
+    hidden = docs / ".notes" / "a.md"
+    hidden.write_text("Hidden notes about zebra crossings.", encoding="utf-8")
+    (docs / "visible.md").write_text("Visible text about giraffes.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            vector_store = InMemoryVectorStore()
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=_CountingEmbedder(),
+                vector_store=vector_store,
+            )
+            await indexer.index_source(str(hidden))
+            assert any("zebra" in c.content for c, _ in await _dense_rows(vector_store))
+
+            hidden.unlink()
+            report = await indexer.index_directory(str(docs))
+            assert report.documents_pruned == 1
+            assert report.vectors_deleted > 0
+            assert not any("zebra" in c.content for c in await store.get_chunks())
+            await _assert_dense_matches_sqlite(store, vector_store)
+        finally:
+            await store.close()
+
+    asyncio.run(run())

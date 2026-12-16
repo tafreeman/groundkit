@@ -52,6 +52,11 @@ relative-`--index-dir` crash. Nothing is published under this version.
 
 ### Fixed
 
+- A directory ingest no longer prunes a document whose file still exists. The
+  walk skips hidden directories and extensions the loader does not accept, and
+  the prune pass treated "not walked" as "gone", so `grk ingest .notes/a.md`
+  followed by `grk ingest .` deleted the document. The pass now deletes only
+  sources absent from disk. Affected 0.2.1 and earlier (GK-01).
 - A metadata-filtered dense search now bypasses any ANN index explicitly.
   With an index present, the over-fetch (`limit=count_rows`) returned only
   the rows in the probed partitions, so filter-then-truncate could come back
