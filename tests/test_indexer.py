@@ -1887,3 +1887,158 @@ def test_directory_sweep_still_prunes_deleted_hidden_source_and_vectors(tmp_path
             await store.close()
 
     asyncio.run(run())
+
+
+# -- GK-032: cleanup and error-translation branches no test reached ------------
+
+
+def test_a_directory_walk_failure_is_an_ingestion_error(
+    tmp_path: Path, corpus: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``OSError`` from the walk reaches the caller as ``IngestionError``.
+
+    The CLI catches ``GroundkitError`` only, so a raw ``OSError`` from an
+    unreadable subdirectory would end ``grk ingest`` in a traceback rather
+    than a clean failure naming the directory.
+    """
+
+    def _unreadable(root: Path, extensions: tuple[str, ...]) -> list[Path]:
+        del root, extensions
+        raise PermissionError(13, "Permission denied", "sub")
+
+    monkeypatch.setattr("groundkit.indexer.discover_files", _unreadable)
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=corpus))
+            with pytest.raises(IngestionError, match="Failed to walk directory") as excinfo:
+                await indexer.index_directory(str(corpus))
+            assert isinstance(excinfo.value.__cause__, PermissionError)
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+class _FixedIdLoader:
+    """Returns one document under a fixed ``document_id`` with changing content.
+
+    Production ids are a fresh ``uuid4`` per load, so the replace path's
+    id-collision branch is unreachable through :class:`FileLoader`. A loader
+    with a content-derived or caller-chosen id makes it the normal path, which
+    is the case the branch exists for.
+    """
+
+    def __init__(self) -> None:
+        self.content = "first version of the fixed-id document"
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        return []
+
+    async def load(self, source: str) -> list[Document]:
+        return [Document(document_id="fixed-id", source=source, content=self.content)]
+
+
+def test_a_reused_document_id_deletes_old_vectors_before_adding_new_ones(
+    tmp_path: Path,
+) -> None:
+    """GK-032: with old and new ids equal, ``delete`` must run before ``add``.
+
+    Rows added under the new id cannot be told apart from the old ones, so a
+    delete that came second would remove the vectors just written. The result
+    is silent data loss: SQLite holds the chunks and the dense store holds
+    nothing for them, and nothing raises.
+    """
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            recorder = _RecordingVectorStore()
+            loader = _FixedIdLoader()
+            indexer = Indexer(store, loader, embedder=_CountingEmbedder(), vector_store=recorder)
+
+            await indexer.index_source("memory://fixed")
+            assert recorder.calls == ["add"]
+
+            loader.content = "second version, so the fingerprint no longer matches"
+            report = await indexer.index_source("memory://fixed")
+
+            assert report.documents_indexed == 1
+            assert recorder.calls == ["add", "delete", "add"]
+            await _assert_dense_matches_sqlite(store, recorder)
+            assert await _dense_rows(recorder)
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_a_failed_snapshot_unlink_is_logged_not_raised(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """ADR-0023 decision 3: snapshot cleanup is best-effort and never fatal.
+
+    Every caller runs after the durable state is already correct, so an
+    ``OSError`` here is litter. A directory at the snapshot path makes
+    ``unlink`` fail on every platform.
+    """
+    snapshot_dir = tmp_path / "default.snapshots"
+    (snapshot_dir / "doc-dir").mkdir(parents=True)
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=tmp_path),
+                collection="default",
+                snapshot_dir=snapshot_dir,
+            )
+            with caplog.at_level("WARNING", logger="groundkit.indexer"):
+                await indexer._remove_snapshot("doc-dir")
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+    assert (snapshot_dir / "doc-dir").is_dir()
+    assert "Could not remove snapshot for document doc-dir" in caplog.text
+
+
+def test_a_snapshot_symlink_escaping_the_root_is_left_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ``is_within_base`` refusal in ``_remove_snapshot``.
+
+    ``snapshot_path_for`` already refuses every escaping *shape*, so the only
+    way left to resolve outside the root is a symlink at the final component.
+    ``unlink`` would remove the link rather than its target, so this guard is
+    defense in depth. This test pins its contract: a path that resolves
+    outside the snapshot root is never acted on, and the refusal is logged.
+    """
+    snapshot_dir = tmp_path / "default.snapshots"
+    snapshot_dir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("must survive", encoding="utf-8")
+    link = snapshot_dir / "doc-link"
+    link.symlink_to(outside)
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=tmp_path),
+                collection="default",
+                snapshot_dir=snapshot_dir,
+            )
+            with caplog.at_level("WARNING", logger="groundkit.indexer"):
+                await indexer._remove_snapshot("doc-link")
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+    assert link.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "must survive"
+    assert "Refusing to remove a snapshot path outside" in caplog.text

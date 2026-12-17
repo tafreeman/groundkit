@@ -911,6 +911,75 @@ class TestUrlLoaderRefusesQueryStringCredentials:
         assert list(tmp_path.rglob("*")) == []
 
 
+class TestUrlLoaderRejectsUnsafeUrlShape:
+    """GK-032: the three refusals in `_reject_unsafe_url_shape` that run before
+    the SSRF guard and had no direct test.
+
+    The transport here answers 200 with a real body, unlike `_boom`, so each
+    test fails twice over if its guard is removed: the load succeeds instead of
+    raising, and the handler records a request. A refusal that only happened
+    to come from somewhere else (the SSRF guard's `ConfigurationError`, an
+    httpx parse error) fails the `IngestionError` match.
+    """
+
+    @staticmethod
+    def _recording_client(requests: list[httpx.Request]) -> httpx.AsyncClient:
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"body")
+
+        return _client(handler)
+
+    @pytest.mark.parametrize(
+        ("url", "scheme"),
+        [
+            ("ftp://example.com/doc", "ftp"),
+            ("file:///etc/passwd", "file"),
+            ("gopher://example.com/doc", "gopher"),
+            ("example.com/doc", ""),
+        ],
+    )
+    def test_a_non_http_scheme_is_refused_before_any_request(
+        self, tmp_path: Path, url: str, scheme: str
+    ) -> None:
+        requests: list[httpx.Request] = []
+        loader = UrlLoader(tmp_path, client=self._recording_client(requests))
+        with pytest.raises(IngestionError, match="scheme must be http or https") as excinfo:
+            _load(loader, url)
+        assert f"got {scheme!r}" in str(excinfo.value)
+        assert requests == []
+
+    @pytest.mark.parametrize("url", ["http:///doc", "https://:443/doc"])
+    def test_a_url_with_no_host_is_refused_before_any_request(
+        self, tmp_path: Path, url: str
+    ) -> None:
+        requests: list[httpx.Request] = []
+        loader = UrlLoader(tmp_path, client=self._recording_client(requests))
+        with pytest.raises(IngestionError, match="no host"):
+            _load(loader, url)
+        assert requests == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://reader:hunter2@example.com/doc",
+            "https://reader@example.com/doc",
+            "https://:hunter2@example.com/doc",
+        ],
+    )
+    def test_userinfo_is_refused_and_never_persisted(self, tmp_path: Path, url: str) -> None:
+        """The case that matters most. Without the refusal the fetch
+        succeeds and the URL, credential included, becomes `Document.source`,
+        which SQLite stores and every citation repeats."""
+        requests: list[httpx.Request] = []
+        loader = UrlLoader(tmp_path, client=self._recording_client(requests))
+        with pytest.raises(IngestionError, match="userinfo credentials") as excinfo:
+            _load(loader, url)
+        assert "hunter2" not in str(excinfo.value)
+        assert requests == []
+        assert list(tmp_path.rglob("*")) == []
+
+
 # -- content-sized writes never run on the event loop --------------------------
 
 #: The scratch filename ``UrlLoader._extract_html`` writes the decoded body to

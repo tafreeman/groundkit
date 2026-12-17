@@ -20,11 +20,15 @@ test functions, matching ``tests/test_embeddings.py``.
 from __future__ import annotations
 
 import asyncio
+import socket
+import threading
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
 from groundkit.errors import ConfigurationError
+from groundkit.utils import url_safety
 from groundkit.utils.url_safety import (
     DEFAULT_ALLOWED_SCHEMES,
     classify_address,
@@ -558,3 +562,62 @@ class TestEnsureSafeEndpointAllowPrivateEndpoint:
                 )
 
         _run(run())
+
+
+# ── GK-032: the empty-host refusal and the real resolver ───────────────
+
+
+class TestEnsureSafeEndpointFailsClosedOnAnEmptyHost:
+    """httpx parses these URLs without error and reports an empty host.
+
+    Without the refusal, ``ipaddress.ip_address("")`` raises, the empty host
+    falls through to the DNS branch, and the guard classifies whatever the
+    resolver answers. A resolver that answers with a public address, as the
+    fake here does, would make the guard pass a URL it never examined.
+    """
+
+    @pytest.mark.parametrize("url", ["http:///v1", "https://:443/v1", "unix:///tmp/ollama.sock"])
+    def test_a_url_httpx_reads_as_hostless_is_refused_before_resolution(self, url: str) -> None:
+        looked_up: list[str] = []
+
+        async def resolver(host: str) -> Sequence[str]:
+            looked_up.append(host)
+            return ["93.184.216.34"]
+
+        async def run() -> None:
+            with pytest.raises(ConfigurationError, match="no host to validate"):
+                await ensure_safe_endpoint(url, resolver=resolver)
+
+        _run(run())
+        assert looked_up == []
+
+
+class TestDefaultResolver:
+    """``_default_resolver``, which every other test replaces so none touches DNS.
+
+    ``socket.getaddrinfo`` is faked here instead, so the module's own
+    adaptation of its result is what runs: element 0 of each sockaddr, for
+    both the IPv4 2-tuple and the IPv6 4-tuple, in resolver order, with
+    duplicates kept, and resolved off the event-loop thread.
+    """
+
+    def test_returns_every_address_in_resolver_order_off_the_loop_thread(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("93.184.216.34", 0)),
+        ]
+        calls: list[tuple[str, object, bool]] = []
+
+        def fake_getaddrinfo(host: str, port: object) -> list[Any]:
+            calls.append((host, port, threading.current_thread() is threading.main_thread()))
+            return infos
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+        result = asyncio.run(url_safety._default_resolver("embed.example.com"))
+
+        assert result == ["93.184.216.34", "2001:db8::1", "93.184.216.34"]
+        assert calls == [("embed.example.com", None, False)]

@@ -1331,3 +1331,58 @@ def test_bm25_scoring_does_not_run_on_the_event_loop(
         await store.close()
 
     asyncio.run(run())
+
+
+def test_the_widening_cap_warns_instead_of_truncating_silently(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """GK-032: the snapshot filter's give-up branch.
+
+    Enough post-open chunks outrank everything eligible that every widened
+    fetch, up to the last of ``_MAX_SNAPSHOT_FETCH_ATTEMPTS``, comes back full
+    and filters to nothing. The search returns fewer than ``top_k``, which is
+    allowed. Doing so without a word is not: a caller seeing a short result
+    is entitled to know the cap cut the search short, not the corpus. Removing
+    the branch still ends the loop with the same result, so only the warning
+    tells the two apart.
+    """
+
+    async def run() -> None:
+        store = await _populated_store(tmp_path)
+        pre_open_chunks = await store.get_chunks()
+        scripted = _ScriptedVectorStore()
+        embedder = InMemoryEmbedder(dimensions=8)
+        await store.write_manifest(
+            EmbeddingIdentity(
+                provider=embedder.provider,
+                model_name=embedder.model_name,
+                dimensions=embedder.dimensions,
+            )
+        )
+        scripted.ranked = [(chunk, 1.0) for chunk in pre_open_chunks]
+        retriever = await Retriever.open(store, embedder=embedder, vector_store=scripted)
+
+        post_open_chunks: list[Chunk] = []
+        for index in range(16):
+            doc = Document(source=str(tmp_path / f"late-{index}.md"), content=f"late {index}")
+            await store.upsert_document(
+                source=doc.source, document_id=doc.document_id, content_hash="h-post"
+            )
+            chunks = _chunks_for(doc)
+            await store.add_chunks(chunks, source=doc.source)
+            post_open_chunks.extend(chunks)
+
+        scripted.ranked = [(chunk, 9.9) for chunk in post_open_chunks] + [
+            (chunk, 1.0) for chunk in pre_open_chunks
+        ]
+        scripted.requested.clear()
+
+        with caplog.at_level("WARNING", logger="groundkit.retrieval.search"):
+            response = await retriever.search("anything", top_k=1, mode="dense")
+
+        assert response.results == []
+        assert scripted.requested == [1, 2, 4, 8, 16]
+        assert "still short of top_k after 5 widening attempts" in caplog.text
+        await store.close()
+
+    asyncio.run(run())

@@ -1092,6 +1092,50 @@ def test_cancellation_waits_for_the_worker_before_releasing_the_lock(tmp_path: P
     asyncio.run(run())
 
 
+def test_a_failed_worker_spawn_releases_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GK-032: the lock release in ``_run``'s task-creation ``except``.
+
+    ``_run`` frees its lock from the worker's done-callback, and that callback
+    is attached only once the worker task exists. When ``ensure_future``
+    itself raises, the ``except`` around it is the only release. Without it
+    the lock stays held forever, so every later operation on this store
+    blocks with no exception and no log line. The ``wait_for`` bound turns
+    that silent deadlock into a failure.
+
+    Only the first ``ensure_future`` call fails. ``asyncio.shield`` and
+    ``asyncio.wait_for`` call it too, so the fake hands every later call to
+    the real function. It closes the coroutine it refuses, as the event loop
+    would, so the refusal leaves no "never awaited" warning behind.
+    """
+    real_ensure_future = asyncio.ensure_future
+    calls = 0
+
+    def _fail_first_spawn(coro_or_future: Any, *, loop: Any = None) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            coro_or_future.close()
+            raise RuntimeError("worker spawn refused")
+        return real_ensure_future(coro_or_future, loop=loop)
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            monkeypatch.setattr(asyncio, "ensure_future", _fail_first_spawn)
+            with pytest.raises(RuntimeError, match="worker spawn refused"):
+                await store.get_document_sources()
+            assert not store._lock.locked()
+
+            await asyncio.wait_for(store.upsert_document("/corpus/a.md", "doc-a", "hash-a"), 5)
+            assert await store.get_document_sources() == {"doc-a": "/corpus/a.md"}
+        finally:
+            await asyncio.wait_for(store.close(), 5)
+
+    asyncio.run(run())
+
+
 class _SlowCloseConnection(sqlite3.Connection):
     """A connection whose ``close()`` blocks until released.
 
@@ -1654,3 +1698,43 @@ def test_open_reports_an_unlistable_dir_as_storage_error_and_creates_nothing(
         asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
     monkeypatch.undo()
     assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+class _SchemaFailingConnection(sqlite3.Connection):
+    """A connection whose schema script fails, as a corrupted file's would.
+
+    ``sqlite3.Connection`` forbids attribute assignment, so a subclass passed
+    as ``factory`` is the only way to make ``executescript`` raise; see
+    :class:`_SlowCloseConnection` for the same constraint.
+    """
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        del sql_script
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+
+def test_a_failed_schema_application_closes_the_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GK-032: ``open``'s schema-application ``except`` closes the handle.
+
+    The caller never receives the connection, so nothing else can close it.
+    Left to CPython refcounting, the close is not guaranteed, and on Windows
+    an open handle also blocks deleting or replacing the file.
+    """
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def _connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(*args, factory=_SchemaFailingConnection, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", _connect)
+
+    with pytest.raises(StorageError, match="failed to open metadata store"):
+        asyncio.run(SQLiteMetadataStore.open(tmp_path / "idx", "default"))
+
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")

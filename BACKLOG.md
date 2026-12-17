@@ -82,7 +82,6 @@ Declined section with the reason)
 |---|---|---|---|---|---|---|
 | GK-033 | Decide whether to adopt ADR-0002's persisted postings | MED | G | L | todo | — |
 | GK-031 | Published eval figures are known-stale and need regenerating | LOW | — | S | todo | — |
-| GK-032 | Untested cleanup-on-error and URL-shape guards | MED | — | M | todo | — |
 | GK-034 | Partial vector loss is undetected; dense search returns incomplete results as success | MED | — | M | todo | — |
 
 ---
@@ -308,41 +307,6 @@ Recorded so the earlier work order is not re-followed as written.
   internal contradiction, and the installation dependency list are all current. What
   survives is GK-005, GK-006 and GK-007.
 
-
-### GK-032 — Untested cleanup-on-error and URL-shape guards
-
-- **Severity** MED · **Effort** M · **ADR** no · **Verified**
-
-Coverage sits comfortably above both gates, which is exactly what makes these invisible: the
-uncovered lines are concentrated in the failure classes this repo has a documented history of
-getting wrong — crash windows, cleanup invoked from an exception handler, and credential
-handling — while the percentage is padded by trivial guards. The two worth doing first:
-
-- `index/metadata.py` — the lock release on task-creation failure in `_run`. The lock is
-  normally freed by the done-callback attached to the worker task, but that callback is only
-  attached *after* the task is created. If `ensure_future`/`to_thread` itself raises, this
-  branch is the only thing that frees it, and a regression deadlocks the store permanently:
-  every later read or write on that connection blocks forever, with no exception and no log
-  line. Its sibling rollback branch two lines up is already regression-tested; this one is the
-  gap in an otherwise careful design.
-- `ingestion/url_loader.py` — `_reject_unsafe_url_shape`, which runs on every fetch *before*
-  the SSRF guard. It refuses a non-http(s) scheme, an empty host, and userinfo credentials in
-  the URL. None of the three has a direct test. The credential case matters most: the URL is
-  persisted verbatim as `Document.source`, so a regression silently writes `user:pass@host`
-  into SQLite and into every citation built from that document.
-
-Also uncovered and worth closing with them: `runtime.py`'s registry-closed guard and its
-cleanup-on-construction-failure path, `index/metadata.py`'s schema-application rollback,
-`retrieval/search.py`'s snapshot-filter give-up branch, and `retrieval/rerank.py`'s genuine
-"`groundkit[rerank]` is not installed" message — the single most common real-world failure for
-that feature, and reachable with no mocking on a machine without the extra.
-
-**Acceptance criteria**
-
-- [ ] The two headline guards have regression tests, each shown to fail against the reverted
-      source per SPEC.md §8.
-- [ ] The remaining paths above are either tested or explicitly argued as unreachable in a
-      comment, so a later reader does not re-triage them from scratch.
 
 ### GK-033 — Decide whether to adopt ADR-0002's persisted postings
 

@@ -671,3 +671,55 @@ def test_a_failed_rebuild_is_still_charged_to_the_counters(tmp_path: Path) -> No
             await runtime.aclose()
 
     asyncio.run(run())
+
+
+# -- GK-032: the registry-closed guard and construction-failure cleanup --------
+
+
+def test_a_closed_registry_refuses_to_open_a_runtime(tmp_path: Path) -> None:
+    """``aclose`` is final: a later ``acquire`` raises rather than reopening.
+
+    Without the guard, an ``acquire`` that raced or followed shutdown opened a
+    fresh store handle and parked it in a registry nothing will close again.
+    The second ``aclose`` pins the documented idempotence.
+    """
+
+    async def run() -> None:
+        await _write(tmp_path, "col", "/a.md", "doc-a", "alpha")
+        registry = CollectionRegistry(tmp_path)
+        await registry.aclose()
+        with pytest.raises(StorageError, match="CollectionRegistry is closed"):
+            async with registry.acquire("col"):
+                pass
+        await registry.aclose()
+
+    asyncio.run(run())
+
+
+def test_a_rejected_construction_closes_the_store_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``CollectionRuntime.open`` opens the store before validating the pair.
+
+    Half a dense pair is a ``ConfigurationError`` from the constructor, which
+    runs after the store is already open. The ``except`` around it is the
+    only thing that closes that handle, since the caller never receives an
+    object to close.
+    """
+    closed: list[SQLiteMetadataStore] = []
+    real_close = SQLiteMetadataStore.close
+
+    async def _recording_close(self: SQLiteMetadataStore) -> None:
+        closed.append(self)
+        await real_close(self)
+
+    monkeypatch.setattr(SQLiteMetadataStore, "close", _recording_close)
+
+    async def run() -> None:
+        await _write(tmp_path, "col", "/a.md", "doc-a", "alpha")
+        closed.clear()
+        with pytest.raises(ConfigurationError):
+            await CollectionRuntime.open(tmp_path, "col", embedder=InMemoryEmbedder())
+        assert len(closed) == 1
+
+    asyncio.run(run())

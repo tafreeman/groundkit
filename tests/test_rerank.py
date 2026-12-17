@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import math
+import sys
 import threading
 import time
 from pathlib import Path
@@ -632,6 +633,29 @@ class TestCrossEncoderRerankerFailsClosed:
 
         with pytest.raises(RerankerNotConfiguredError, match="failed to initialize"):
             _import_cross_encoder()
+
+    def test_a_missing_extra_names_the_install_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GK-032: the genuine "not installed" message, the most common real
+        failure for this feature.
+
+        Every other test here replaces ``_import_cross_encoder`` wholesale, so
+        none reached this branch. A ``None`` entry in ``sys.modules`` makes
+        ``import torch`` raise ``ImportError`` whether or not the extra is
+        installed, so this holds in the gated rerank job too. The match
+        separates it from the sibling "installed but failed to initialize"
+        branch, which would catch an ``ImportError`` if this one were gone.
+        """
+        from groundkit.retrieval.rerank import _import_cross_encoder
+
+        monkeypatch.setitem(sys.modules, "torch", None)
+
+        with pytest.raises(
+            RerankerNotConfiguredError, match=r"pip install groundkit\[rerank\]"
+        ) as excinfo:
+            _import_cross_encoder()
+        assert isinstance(excinfo.value.__cause__, ImportError)
 
     def test_non_scalar_prediction_output_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A multi-label model emits a row per label, not a relevance score.
