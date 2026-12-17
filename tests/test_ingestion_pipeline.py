@@ -211,6 +211,23 @@ class TestCredentialRedaction:
         for secret in _SECRETS:
             assert secret not in message, f"{secret!r} leaked into the exception: {message!r}"
 
+    def test_a_cause_that_quotes_the_source_back_is_redacted_too(self) -> None:
+        """The wrapper sanitized the source it quoted, then appended the cause's
+        own text raw. Parsers and HTTP clients routinely quote their input in an
+        error, so the credential came back through ``{exc}``. The CLI prints
+        this message verbatim. The cause's own detail must survive redaction."""
+        pipeline = IngestionPipeline(
+            loader=_RaisingLoader(ValueError(f"cannot parse {_CREDENTIAL_URL}"))
+        )
+
+        with pytest.raises(IngestionError) as excinfo:
+            asyncio.run(pipeline.ingest(_CREDENTIAL_URL))
+
+        message = str(excinfo.value)
+        for secret in _SECRETS:
+            assert secret not in message, f"{secret!r} leaked into the exception: {message!r}"
+        assert "cannot parse https://***@example.com/doc.txt" in message
+
     def test_completion_logs_are_also_sanitized(self, caplog: pytest.LogCaptureFixture) -> None:
         """The success path logs the source twice more. A URL that passes the
         loader's credential-shaped-key check can still carry a secret in a query

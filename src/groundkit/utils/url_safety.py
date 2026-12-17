@@ -397,6 +397,38 @@ def sanitize_url(url: str, secret: str | None = None) -> str:
     return sanitized
 
 
+def redact_source(text: str, source: str) -> str:
+    """Return *text* with every verbatim copy of *source* replaced by its sanitized form.
+
+    For an error message that quotes a cause's own text after the sanitized
+    source. ``IngestionPipeline.ingest`` and ``Indexer._process`` both wrap an
+    untyped loader failure as ``Loader failed for {sanitize_url(source)!r}:
+    {exc}``, and parsers and HTTP clients routinely quote their input in an
+    error. The source was sanitized where the wrapper quoted it and came back
+    raw through ``{exc}``, credential included, into a message the CLI prints
+    verbatim.
+
+    Only verbatim copies are replaced. A cause that re-encodes the URL first is
+    not caught, and query values are not chased one by one, because a short
+    value such as ``id=1`` would mangle unrelated text. The built-in
+    ``UrlLoader`` refuses userinfo and credential-named parameters before any
+    other code sees the URL, so this backstops third-party loaders rather than
+    standing as the only guard.
+
+    Args:
+        text: The text that may quote *source*, typically ``str(exc)``.
+        source: The raw source, a URL or a filesystem path. A path survives
+            :func:`sanitize_url` unchanged, so for a path this is a no-op.
+
+    Returns:
+        *text* with each occurrence of *source* replaced. Never raises, since
+        it runs on error paths.
+    """
+    if not source:
+        return text
+    return text.replace(source, sanitize_url(source))
+
+
 def classify_address(literal: str) -> str | None:
     """Classify an address literal as safe or name the predicate that rejects it.
 

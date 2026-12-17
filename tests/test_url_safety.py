@@ -34,6 +34,7 @@ from groundkit.utils.url_safety import (
     classify_address,
     credential_query_params,
     ensure_safe_endpoint,
+    redact_source,
     sanitize_url,
     validate_endpoint_shape,
 )
@@ -621,3 +622,24 @@ class TestDefaultResolver:
 
         assert result == ["93.184.216.34", "2001:db8::1", "93.184.216.34"]
         assert calls == [("embed.example.com", None, False)]
+
+
+class TestRedactSource:
+    """``redact_source`` backs the loader-failure messages in the pipeline and
+    the indexer, which quote a cause's text after the sanitized source."""
+
+    def test_every_verbatim_copy_of_a_url_source_is_sanitized(self) -> None:
+        source = "https://reader:hunter2@example.com/doc?token=sk-q"
+        text = f"cannot parse {source}; retried {source}"
+        redacted = redact_source(text, source)
+        assert "hunter2" not in redacted
+        assert "sk-q" not in redacted
+        assert redacted.count("https://***@example.com/doc?token=%2A%2A%2A") == 2
+
+    def test_a_filesystem_path_is_left_intact(self) -> None:
+        source = "/srv/corpus/notes/meeting.txt"
+        text = f"File not found: {source}"
+        assert redact_source(text, source) == text
+
+    def test_an_empty_source_changes_nothing(self) -> None:
+        assert redact_source("unrelated text", "") == "unrelated text"

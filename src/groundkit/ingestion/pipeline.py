@@ -32,7 +32,7 @@ from groundkit.contracts import Chunk
 from groundkit.errors import IngestionError
 from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.ingestion.protocols import ChunkerProtocol, LoaderProtocol
-from groundkit.utils.url_safety import sanitize_url
+from groundkit.utils.url_safety import redact_source, sanitize_url
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,8 @@ class IngestionPipeline:
         except IngestionError:
             raise
         except Exception as exc:
-            raise IngestionError(f"Loader failed for {safe_source!r}: {exc}") from exc
+            detail = redact_source(str(exc), source)
+            raise IngestionError(f"Loader failed for {safe_source!r}: {detail}") from exc
 
         all_chunks: list[Chunk] = []
         for doc in documents:

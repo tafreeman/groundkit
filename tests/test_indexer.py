@@ -1782,6 +1782,39 @@ def test_loader_failure_message_does_not_echo_url_credentials(tmp_path: Path) ->
     assert message == "Loader failed for 'https://***@example.com/x?token=%2A%2A%2A': boom"
 
 
+class _EchoingLoader:
+    """A loader whose untyped failure quotes its input back, as parsers do."""
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        return []
+
+    async def load(self, source: str) -> list[Document]:
+        raise ValueError(f"cannot parse {source}")
+
+
+def test_loader_failure_message_does_not_echo_credentials_through_the_cause(
+    tmp_path: Path,
+) -> None:
+    """The source was sanitized where the wrapper quoted it, and then came back
+    raw inside the appended cause text. The password must go from both."""
+
+    async def run() -> str:
+        store = await _open(tmp_path)
+        try:
+            indexer = Indexer(store, _EchoingLoader())
+            with pytest.raises(IngestionError, match="Loader failed") as excinfo:
+                await indexer.index_source("https://user:hunter2@example.com/x?token=sk-q")
+            return str(excinfo.value)
+        finally:
+            await store.close()
+
+    message = asyncio.run(run())
+    assert "hunter2" not in message
+    assert "sk-q" not in message
+    assert "cannot parse" in message
+
+
 def test_loader_failure_on_an_unparseable_url_is_still_wrapped(tmp_path: Path) -> None:
     """Sanitizing the source must not itself raise: urlsplit rejects
     malformed brackets, and a ValueError from the error path replaced the

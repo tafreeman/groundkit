@@ -49,7 +49,7 @@ from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.ingestion.pipeline import DEFAULT_MAX_CONCURRENT, discover_files
 from groundkit.telemetry import SpanAttributes, allowlisted_span, get_tracer, span_attributes
 from groundkit.utils.path_safety import is_within_base
-from groundkit.utils.url_safety import sanitize_url
+from groundkit.utils.url_safety import redact_source, sanitize_url
 
 if TYPE_CHECKING:
     from groundkit.contracts import Chunk, Document
@@ -879,8 +879,10 @@ class Indexer:
             raise
         except Exception as exc:
             # Sanitized like IngestionPipeline's twin site: a URL source may
-            # carry a credential the loader never got far enough to refuse.
-            raise IngestionError(f"Loader failed for {sanitize_url(source)!r}: {exc}") from exc
+            # carry a credential the loader never got far enough to refuse,
+            # and the cause's own text may quote that source back.
+            detail = redact_source(str(exc), source)
+            raise IngestionError(f"Loader failed for {sanitize_url(source)!r}: {detail}") from exc
 
         if not documents:
             pruned, vectors_deleted = await self._prune_emptied_source(source)
