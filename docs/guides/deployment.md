@@ -132,7 +132,9 @@ What a span may carry is an allowlist, not a denylist
 decision 3). A span can hold things like the collection, mode, counts, latency, model
 names and a typed failure code, but never query text, chunk content, citation spans,
 absolute source paths or metadata-filter values. That rule is stricter than the one for
-logs, because a span attribute exists to leave the process.
+logs, because a span attribute exists to leave the process. It covers a failed call as
+well: the span records the exception's class name and an error status, never the
+exception's message or traceback.
 
 ## Kubernetes
 

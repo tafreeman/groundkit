@@ -47,7 +47,7 @@ from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.dense import verify_dense_side_present
 from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.ingestion.pipeline import DEFAULT_MAX_CONCURRENT, discover_files
-from groundkit.telemetry import get_tracer, span_attributes
+from groundkit.telemetry import SpanAttributes, allowlisted_span, get_tracer, span_attributes
 from groundkit.utils.path_safety import is_within_base
 from groundkit.utils.url_safety import sanitize_url
 
@@ -295,7 +295,9 @@ class Indexer:
         point, not one per file inside :meth:`_process`). Only allowlisted
         attributes ever reach it: the collection name, the report's
         document and chunk counts on success, and — on any failure — the
-        raised exception's type name as a typed failure code. ``source``
+        raised exception's type name as a typed failure code, set by
+        :func:`~groundkit.telemetry.allowlisted_span` so the exception's
+        message (which names the path) never reaches the span. ``source``
         itself is a path and is never attached at any point (ADR-0022
         decision 3 forbids absolute source paths on a span, at every
         level); nothing in this method reads it back once loading starts.
@@ -308,28 +310,20 @@ class Indexer:
             EmbeddingError: A dense-enabled run failed to embed.
             StorageError: If persisting fails.
         """
-        with tracer.start_as_current_span("groundkit.ingest.index_source") as span:
-            try:
-                await self._verify_identity()
-                outcome = await self._process(source)
-                report = IndexReport(
-                    files_seen=1,
-                    documents_indexed=outcome.documents_indexed,
-                    documents_skipped=outcome.documents_skipped,
-                    chunks_written=outcome.chunks_written,
-                    documents_pruned=outcome.documents_pruned,
-                    vectors_written=outcome.vectors_written,
-                    vectors_deleted=outcome.vectors_deleted,
-                )
-            except Exception as exc:
-                # Telemetry only: this except exists to label the span, never
-                # to handle the failure. The bare `raise` below re-raises the
-                # exact exception, unwrapped, so callers see exactly what they
-                # would have without this span.
-                span.set_attributes(
-                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
-                )
-                raise
+        with allowlisted_span(
+            tracer, "groundkit.ingest.index_source", self._collection_attributes
+        ) as span:
+            await self._verify_identity()
+            outcome = await self._process(source)
+            report = IndexReport(
+                files_seen=1,
+                documents_indexed=outcome.documents_indexed,
+                documents_skipped=outcome.documents_skipped,
+                chunks_written=outcome.chunks_written,
+                documents_pruned=outcome.documents_pruned,
+                vectors_written=outcome.vectors_written,
+                vectors_deleted=outcome.vectors_deleted,
+            )
             span.set_attributes(
                 span_attributes(
                     collection=self._collection,
@@ -360,18 +354,10 @@ class Indexer:
         and pruning semantics — repeated there verbatim from before this
         span existed.
         """
-        with tracer.start_as_current_span("groundkit.ingest.index_directory") as span:
-            try:
-                report = await self._index_directory_impl(source_dir, max_concurrent)
-            except Exception as exc:
-                # Telemetry only: this except exists to label the span, never
-                # to handle the failure. The bare `raise` below re-raises the
-                # exact exception, unwrapped, so callers see exactly what they
-                # would have without this span.
-                span.set_attributes(
-                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
-                )
-                raise
+        with allowlisted_span(
+            tracer, "groundkit.ingest.index_directory", self._collection_attributes
+        ) as span:
+            report = await self._index_directory_impl(source_dir, max_concurrent)
             span.set_attributes(
                 span_attributes(
                     collection=self._collection,
@@ -503,6 +489,10 @@ class Indexer:
             vectors_written=totals.vectors_written,
             vectors_deleted=vectors_deleted,
         )
+
+    def _collection_attributes(self) -> SpanAttributes:
+        """The failure attributes both ingest spans share: the collection name only."""
+        return span_attributes(collection=self._collection)
 
     async def _verify_identity(self) -> None:
         """Verify the collection manifest before any run does work.

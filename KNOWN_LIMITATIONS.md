@@ -568,7 +568,11 @@ row suggests.
   ingest, retrieve and synthesize, with the attribute allowlist holding (no
   query text, source path or content). The synthesize check used the host's
   Ollama, because the compose stack's own `ollama` volume holds only the
-  embedding model.
+  embedding model. That session checked successful calls. A failed call's span
+  exported the exception's message and traceback until every span site moved
+  onto `telemetry.allowlisted_span`. The failure path is now proven in process
+  against the real SDK (`tests/test_span_instrumentation.py`), not yet against
+  a live Jaeger.
 - **There is no per-file child span.** Per-file latency under `index_directory`'s
   concurrent fan-out needs its own decision about span semantics.
 

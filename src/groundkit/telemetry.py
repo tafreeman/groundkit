@@ -54,6 +54,13 @@ and there must never be one — see ``tests/test_telemetry.py`` for the tests
 that hold this allowlist to that promise structurally rather than by
 review.
 
+The allowlist also has to hold for what the SDK writes by itself. Left at
+its defaults, ``start_as_current_span`` copies a raised exception's message
+and traceback onto the span, and groundkit exceptions name source paths and
+carry provider error text. Every span site therefore opens its span through
+:func:`allowlisted_span`, which turns those defaults off and records only
+the exception's class name.
+
 ## Attribute key naming scheme
 
 Keys are dotted, OTel-style, under a ``groundkit.`` prefix. Concepts
@@ -104,11 +111,13 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
 from opentelemetry import trace
-from opentelemetry.trace import Tracer
+from opentelemetry.trace import Span, Status, StatusCode, Tracer
 
 # Local literal types — deliberately NOT imported from retrieval.search or
 # evals.schema (this module is a leaf; see the module docstring).
@@ -466,6 +475,61 @@ def span_attributes(
     if chat_model is not None:
         attributes["groundkit.chat.model"] = chat_model
     return attributes
+
+
+#: The span attribute types ``span_attributes`` produces.
+SpanAttributes = Mapping[str, str | int | float]
+
+
+@contextmanager
+def allowlisted_span(
+    tracer: Tracer,
+    name: str,
+    failure_attributes: Callable[[], SpanAttributes],
+) -> Iterator[Span]:
+    """Open a span whose failure record holds the exception's type name and nothing else.
+
+    Every SPEC.md §3 span site goes through this rather than calling
+    ``tracer.start_as_current_span`` directly. The reason is what the SDK
+    does by default when the body raises: ``record_exception=True`` writes the
+    exception's message and traceback onto the span as an ``exception``
+    event, and ``set_status_on_exception=True`` copies the message into the
+    status description. Both reach the exporter. Groundkit exceptions name
+    source paths (``IngestionError``) and carry provider error text
+    (``ChatError``), so the default exported exactly what ADR-0022 decision 3
+    forbids at every level. Each site used to hand-roll its own
+    ``except Exception`` to add ``failure_kind``, and none of them turned
+    either default off, so a test double that recorded only what groundkit
+    set could not see the leak.
+
+    This helper turns both defaults off and records the failure itself:
+    ``failure_kind`` as the exception's class name, the attributes
+    ``failure_attributes`` returns (called at failure time, so a duration
+    can be measured then), and ``ERROR`` status whose description is the same
+    class name. The exception is re-raised unchanged. The ``except`` is as
+    wide as the SDK default it replaces, ``Exception``, so a cancellation
+    still unwinds through it untouched.
+
+    Args:
+        tracer: The module's tracer, from :func:`get_tracer`.
+        name: The span name, for example ``"groundkit.retrieve.search"``.
+        failure_attributes: Builds extra allowlisted attributes for a failed
+            span. Pass the result of :func:`span_attributes`, never a
+            hand-built dict.
+
+    Yields:
+        The open span, for the caller to label on success.
+    """
+    with tracer.start_as_current_span(
+        name, record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            yield span
+        except Exception as exc:
+            kind = type(exc).__name__
+            span.set_attributes({**failure_attributes(), **span_attributes(failure_kind=kind)})
+            span.set_status(Status(StatusCode.ERROR, kind))
+            raise
 
 
 class JsonLogFormatter(logging.Formatter):

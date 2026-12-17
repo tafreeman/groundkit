@@ -25,7 +25,7 @@ from groundkit.index.bm25 import BM25Index
 from groundkit.index.dense import verify_dense_side_present
 from groundkit.index.protocols import DocumentRecord, DocumentRecordStoreProtocol
 from groundkit.retrieval.fusion import reciprocal_rank_fusion
-from groundkit.telemetry import get_tracer, span_attributes
+from groundkit.telemetry import allowlisted_span, get_tracer, span_attributes
 
 if TYPE_CHECKING:
     from groundkit.contracts import Chunk
@@ -315,73 +315,66 @@ class Retriever:
         ``tests/test_span_instrumentation.py`` exists to pin down with a
         sentinel value.
         """
-        with tracer.start_as_current_span("groundkit.retrieve.search") as span:
-            try:
-                if not query.strip():
-                    raise RetrievalError("Query must not be empty")
-                k = top_k if top_k is not None else self._config.top_k
-                if not 1 <= k <= MAX_TOP_K:
-                    raise RetrievalError(f"top_k must be between 1 and {MAX_TOP_K}, got {k}")
+        with allowlisted_span(
+            tracer,
+            "groundkit.retrieve.search",
+            lambda: span_attributes(collection=self._collection),
+        ) as span:
+            if not query.strip():
+                raise RetrievalError("Query must not be empty")
+            k = top_k if top_k is not None else self._config.top_k
+            if not 1 <= k <= MAX_TOP_K:
+                raise RetrievalError(f"top_k must be between 1 and {MAX_TOP_K}, got {k}")
 
-                started = time.perf_counter_ns()
-                # One lookup object per search, never per retriever: the
-                # document read has to stay live so a document deleted after
-                # open() fails closed instead of resolving against a snapshot
-                # (see :class:`_DocumentRecordLookup`).
-                lookup = _DocumentRecordLookup(self._store)
+            started = time.perf_counter_ns()
+            # One lookup object per search, never per retriever: the
+            # document read has to stay live so a document deleted after
+            # open() fails closed instead of resolving against a snapshot
+            # (see :class:`_DocumentRecordLookup`).
+            lookup = _DocumentRecordLookup(self._store)
 
-                metadata: dict[str, object]
-                stage: Stage
-                if mode == "bm25":
-                    pairs = await self._bm25_search(query, k)
-                    results = await self._resolve(pairs, lookup, apply_threshold=True)
-                    stage = "bm25"
-                    metadata = {"stage": stage, "top_k": k}
-                elif mode == "dense":
-                    embedder, vector_store = self._require_dense(mode)
-                    pairs = await self._dense_candidates(query, k, lookup, embedder, vector_store)
-                    results = await self._resolve(pairs, lookup, apply_threshold=True)
-                    stage = "dense"
-                    metadata = {"stage": stage, "top_k": k}
-                elif mode == "hybrid":
-                    embedder, vector_store = self._require_dense(mode)
-                    bm25_pairs = await self._bm25_search(query, k)
-                    dense_pairs = await self._dense_candidates(
-                        query, k, lookup, embedder, vector_store
-                    )
-                    fused = reciprocal_rank_fusion(
-                        [bm25_pairs, dense_pairs], rrf_k=self._config.rrf_k, top_k=k
-                    )
-                    results = await self._resolve(fused, lookup, apply_threshold=False)
-                    stage = "fusion"
-                    metadata = {"stage": stage, "top_k": k, "rrf_k": self._config.rrf_k}
-                else:
-                    # SearchMode is a type hint, not a runtime guard. Falling
-                    # through to hybrid would answer a typo'd mode with fused
-                    # results and stamp metadata["stage"] = "fusion" on them —
-                    # a wrong answer reported as a valid one, which SPEC.md
-                    # §2's fail-closed rule forbids. An unknown mode is a
-                    # caller bug; name it.
-                    raise RetrievalError(
-                        f"Unknown search mode {mode!r}; expected one of 'bm25', 'dense', 'hybrid'"
-                    )
-
-                latency_ms = (time.perf_counter_ns() - started) / _NS_PER_MS
-                logger.info("Search returned %d results in %.2f ms", len(results), latency_ms)
-                response = SearchResponse(
-                    query=query,
-                    results=results,
-                    total_results=len(results),
-                    metadata={**metadata, "latency_ms": latency_ms},
+            metadata: dict[str, object]
+            stage: Stage
+            if mode == "bm25":
+                pairs = await self._bm25_search(query, k)
+                results = await self._resolve(pairs, lookup, apply_threshold=True)
+                stage = "bm25"
+                metadata = {"stage": stage, "top_k": k}
+            elif mode == "dense":
+                embedder, vector_store = self._require_dense(mode)
+                pairs = await self._dense_candidates(query, k, lookup, embedder, vector_store)
+                results = await self._resolve(pairs, lookup, apply_threshold=True)
+                stage = "dense"
+                metadata = {"stage": stage, "top_k": k}
+            elif mode == "hybrid":
+                embedder, vector_store = self._require_dense(mode)
+                bm25_pairs = await self._bm25_search(query, k)
+                dense_pairs = await self._dense_candidates(query, k, lookup, embedder, vector_store)
+                fused = reciprocal_rank_fusion(
+                    [bm25_pairs, dense_pairs], rrf_k=self._config.rrf_k, top_k=k
                 )
-            except Exception as exc:
-                # Telemetry only: this except exists to label the span, never
-                # to handle the failure. The bare `raise` below re-raises the
-                # exact exception, unwrapped.
-                span.set_attributes(
-                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
+                results = await self._resolve(fused, lookup, apply_threshold=False)
+                stage = "fusion"
+                metadata = {"stage": stage, "top_k": k, "rrf_k": self._config.rrf_k}
+            else:
+                # SearchMode is a type hint, not a runtime guard. Falling
+                # through to hybrid would answer a typo'd mode with fused
+                # results and stamp metadata["stage"] = "fusion" on them —
+                # a wrong answer reported as a valid one, which SPEC.md
+                # §2's fail-closed rule forbids. An unknown mode is a
+                # caller bug; name it.
+                raise RetrievalError(
+                    f"Unknown search mode {mode!r}; expected one of 'bm25', 'dense', 'hybrid'"
                 )
-                raise
+
+            latency_ms = (time.perf_counter_ns() - started) / _NS_PER_MS
+            logger.info("Search returned %d results in %.2f ms", len(results), latency_ms)
+            response = SearchResponse(
+                query=query,
+                results=results,
+                total_results=len(results),
+                metadata={**metadata, "latency_ms": latency_ms},
+            )
             span.set_attributes(
                 span_attributes(
                     collection=self._collection,

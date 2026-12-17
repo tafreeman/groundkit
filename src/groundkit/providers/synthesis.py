@@ -98,7 +98,7 @@ from groundkit.contracts import Citation, RetrievalResult
 from groundkit.errors import SynthesisError
 from groundkit.providers.context_assembly import sanitize_content
 from groundkit.providers.protocols import ChatProtocol
-from groundkit.telemetry import get_tracer, span_attributes
+from groundkit.telemetry import SpanAttributes, allowlisted_span, get_tracer, span_attributes
 
 #: Matches one bracketed citation marker, e.g. ``[1]``. See the module
 #: docstring's "Marker parsing rule" section for what counts as a match and why.
@@ -265,50 +265,46 @@ class Synthesizer:
                 then re-raises it exactly as received; that is not "catching"
                 it in the sense this docstring means, since nothing about the
                 exception is altered, inspected beyond its type, or swallowed.
+                :func:`~groundkit.telemetry.allowlisted_span` also keeps the
+                SDK from copying its message onto the span.
 
         Wrapped in one OTel span, ``groundkit.synthesize.synthesize`` — see
         the module docstring's final section for what may and, above all,
         may NOT become an attribute on it.
         """
-        with tracer.start_as_current_span("groundkit.synthesize.synthesize") as span:
-            started = time.perf_counter()
-            try:
-                if not results:
-                    raise SynthesisError(
-                        "synthesis requires at least one retrieved result; an answer cannot "
-                        "cite spans that were never retrieved"
-                    )
-                if not query.strip():
-                    raise SynthesisError("synthesis requires a non-empty query")
+        started = time.perf_counter()
 
-                prompt = self._prompt_template.format(query=query, sources=_format_sources(results))
-                completion = await self._chat.complete(prompt)
-                answer = completion.strip()
-                if not answer:
-                    raise SynthesisError(
-                        f"{self._chat.provider}/{self._chat.model_name} returned an "
-                        "empty completion"
-                    )
+        def _failure_attributes() -> SpanAttributes:
+            # Only the exception's TYPE NAME reaches the span, added by
+            # allowlisted_span. Its message is never read: a ChatError can
+            # carry the provider's error body, which often echoes the prompt.
+            return span_attributes(
+                duration_ms=(time.perf_counter() - started) * 1000,
+                chat_provider=self._chat.provider,
+                chat_model=self._chat.model_name,
+            )
 
-                citations = _resolve_citations(answer, results)
-                synthesized = SynthesizedAnswer(answer=answer, citations=citations)
-            except Exception as exc:
-                # Telemetry only: this except exists to label the span, never
-                # to handle the failure. The bare `raise` below re-raises the
-                # exact exception, unwrapped — see the Raises section above.
-                # Only the exception's TYPE NAME is read; its message (which,
-                # for SynthesisError, is guaranteed free of retrieved/user
-                # content per the module docstring, but is not re-verified
-                # here) is never touched.
-                span.set_attributes(
-                    span_attributes(
-                        duration_ms=(time.perf_counter() - started) * 1000,
-                        failure_kind=type(exc).__name__,
-                        chat_provider=self._chat.provider,
-                        chat_model=self._chat.model_name,
-                    )
+        with allowlisted_span(
+            tracer, "groundkit.synthesize.synthesize", _failure_attributes
+        ) as span:
+            if not results:
+                raise SynthesisError(
+                    "synthesis requires at least one retrieved result; an answer cannot "
+                    "cite spans that were never retrieved"
                 )
-                raise
+            if not query.strip():
+                raise SynthesisError("synthesis requires a non-empty query")
+
+            prompt = self._prompt_template.format(query=query, sources=_format_sources(results))
+            completion = await self._chat.complete(prompt)
+            answer = completion.strip()
+            if not answer:
+                raise SynthesisError(
+                    f"{self._chat.provider}/{self._chat.model_name} returned an empty completion"
+                )
+
+            citations = _resolve_citations(answer, results)
+            synthesized = SynthesizedAnswer(answer=answer, citations=citations)
             span.set_attributes(
                 span_attributes(
                     result_count=len(results),

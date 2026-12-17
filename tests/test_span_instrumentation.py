@@ -39,6 +39,7 @@ import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from types import TracebackType
+from typing import Any
 
 import pytest
 
@@ -66,12 +67,17 @@ _SENTINEL_QUERY = "zzz-sentinel-9f3c2f61-must-never-leave-this-process-zzz"
 class _FakeSpan:
     """Records its own name and every attribute ever set on it."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, options: Mapping[str, object]) -> None:
         self.name = name
+        self.options = dict(options)
         self.attributes: dict[str, str | int | float] = {}
+        self.status: object = None
 
     def set_attributes(self, attributes: Mapping[str, str | int | float]) -> None:
         self.attributes.update(attributes)
+
+    def set_status(self, status: object) -> None:
+        self.status = status
 
     def __enter__(self) -> _FakeSpan:
         return self
@@ -93,8 +99,8 @@ class _FakeTracer:
     def __init__(self) -> None:
         self.spans: list[_FakeSpan] = []
 
-    def start_as_current_span(self, name: str) -> _FakeSpan:
-        span = _FakeSpan(name)
+    def start_as_current_span(self, name: str, **options: object) -> _FakeSpan:
+        span = _FakeSpan(name, options)
         self.spans.append(span)
         return span
 
@@ -434,3 +440,132 @@ class TestAllSpanSitesTogether:
             "groundkit.synthesize.synthesize",
         ]
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
+        # Every site turns off both SDK defaults that copy exception text onto
+        # the span; see TestSpansNeverExportExceptionContent for why.
+        for span in fake_tracer.spans:
+            assert span.options == {"record_exception": False, "set_status_on_exception": False}
+
+
+# ── The real SDK: what it records by itself when a span body raises ────────
+
+
+@pytest.fixture
+def sdk_exporter(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A real ``TracerProvider`` feeding an ``InMemorySpanExporter``.
+
+    The fake above records only what groundkit code sets on a span, which is
+    the right double for the allowlist tests. It cannot see what the SDK adds
+    by itself. ``start_as_current_span`` defaults to ``record_exception=True``
+    and ``set_status_on_exception=True``, so when the body raises, the SDK
+    writes the exception's message and traceback onto the span as an
+    ``exception`` event and the message again as the status description.
+    Every groundkit exception that names a source path, or echoes a provider
+    error, then exported that content. This fixture is the one place the
+    suite runs the SDK, because only the SDK produces that behavior. The
+    ``otel`` extra is pinned into the ``dev`` group, so CI always runs it.
+    """
+    sdk_trace = pytest.importorskip("opentelemetry.sdk.trace")
+    sdk_export = pytest.importorskip("opentelemetry.sdk.trace.export")
+    in_memory = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    exporter = in_memory.InMemorySpanExporter()
+    provider = sdk_trace.TracerProvider()
+    provider.add_span_processor(sdk_export.SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("groundkit")
+    monkeypatch.setattr(indexer_module, "tracer", tracer)
+    monkeypatch.setattr(search_module, "tracer", tracer)
+    monkeypatch.setattr(synthesis_module, "tracer", tracer)
+    return exporter
+
+
+def _assert_exported_span_is_contained(exporter: Any, name: str, kind: str, secret: str) -> None:
+    """One finished span: typed failure, ERROR status, and ``secret`` nowhere."""
+    from opentelemetry.trace import StatusCode
+
+    [span] = exporter.get_finished_spans()
+    assert span.name == name
+    assert span.attributes["groundkit.failure_kind"] == kind
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == kind
+    assert [event.name for event in span.events] == []
+    rendered = [str(span.status.description), *map(str, span.attributes.items())]
+    for event in span.events:
+        rendered.extend(map(str, event.attributes.items()))
+    for text in rendered:
+        assert secret not in text, f"{secret!r} exported on {name!r}: {text[:120]!r}"
+
+
+class TestSpansNeverExportExceptionContent:
+    """ADR-0022 decision 3 applied to what the SDK records, not only to what
+    groundkit sets: a failed call's span carries the exception's type name
+    and nothing from its message or traceback."""
+
+    def test_a_failed_index_source_exports_no_source_path(
+        self, tmp_path: Path, sdk_exporter: Any
+    ) -> None:
+        secret_dir = tmp_path / _SENTINEL_QUERY
+        secret_dir.mkdir()
+
+        async def run() -> None:
+            store = await _open_store(tmp_path)
+            try:
+                idx = Indexer(store, FileLoader(allowed_base_dir=secret_dir))
+                with pytest.raises(IngestionError, match=_SENTINEL_QUERY):
+                    await idx.index_source(str(secret_dir / "missing.md"))
+            finally:
+                await store.close()
+
+        asyncio.run(run())
+        _assert_exported_span_is_contained(
+            sdk_exporter, "groundkit.ingest.index_source", "IngestionError", _SENTINEL_QUERY
+        )
+
+    def test_a_failed_index_directory_exports_no_source_path(
+        self, tmp_path: Path, sdk_exporter: Any
+    ) -> None:
+        async def run() -> None:
+            store = await _open_store(tmp_path)
+            try:
+                idx = Indexer(store, FileLoader(allowed_base_dir=tmp_path))
+                with pytest.raises(IngestionError, match=_SENTINEL_QUERY):
+                    await idx.index_directory(str(tmp_path / _SENTINEL_QUERY))
+            finally:
+                await store.close()
+
+        asyncio.run(run())
+        _assert_exported_span_is_contained(
+            sdk_exporter, "groundkit.ingest.index_directory", "IngestionError", _SENTINEL_QUERY
+        )
+
+    def test_a_failed_search_exports_no_query_text(
+        self, tmp_path: Path, sdk_exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _echoing_failure(query: str, k: int) -> list[tuple[Chunk, float]]:
+            raise RetrievalError(f"index refused {query!r} at k={k}")
+
+        async def run() -> None:
+            store = await _populated_store(tmp_path)
+            try:
+                retriever = await Retriever.open(store)
+                monkeypatch.setattr(retriever, "_bm25_search", _echoing_failure)
+                with pytest.raises(RetrievalError, match=_SENTINEL_QUERY):
+                    await retriever.search(_SENTINEL_QUERY, mode="bm25")
+            finally:
+                await store.close()
+
+        asyncio.run(run())
+        _assert_exported_span_is_contained(
+            sdk_exporter, "groundkit.retrieve.search", "RetrievalError", _SENTINEL_QUERY
+        )
+
+    def test_a_failed_synthesis_exports_no_provider_echo(self, sdk_exporter: Any) -> None:
+        """Provider error bodies routinely echo the prompt back."""
+
+        async def run() -> None:
+            chat = _ScriptedChat(error=ChatError(f"provider rejected prompt: {_SENTINEL_QUERY}"))
+            with pytest.raises(ChatError, match=_SENTINEL_QUERY):
+                await Synthesizer(chat).synthesize("an ordinary query", [_result()])
+
+        asyncio.run(run())
+        _assert_exported_span_is_contained(
+            sdk_exporter, "groundkit.synthesize.synthesize", "ChatError", _SENTINEL_QUERY
+        )
