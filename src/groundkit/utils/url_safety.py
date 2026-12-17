@@ -468,6 +468,10 @@ def classify_address(literal: str) -> str | None:
         return "protocol_assignment"
     if isinstance(addr, ipaddress.IPv6Address) and addr in _DOCUMENTATION_SINCE_312:
         return "private"
+    # fec0::/10 is deprecated (RFC 3879) but still routed on some internal
+    # networks, and ``ipaddress`` counts it neither private nor reserved.
+    if isinstance(addr, ipaddress.IPv6Address) and addr.is_site_local:
+        return "private"
     if addr.is_private:
         return "private"
     return None
