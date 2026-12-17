@@ -107,9 +107,9 @@ one:
   python -m pip install groundkit
   ```
 
-Both installs report version `0.2.1` (`grk --version`), so the version number
-does not tell you whether you have the fix. If you are not sure, pass an
-absolute `--index-dir`; it works on both.
+A source install reports a development version and the PyPI release reports
+`0.2.1`, so `grk --version` tells you which one you have. If you are not sure,
+pass an absolute `--index-dir`; it works on both.
 
 To work on groundkit itself, clone it and use [uv](https://docs.astral.sh/uv/)
 (a Python package manager). Then put `uv run` in front of each `grk` command.

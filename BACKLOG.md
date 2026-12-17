@@ -83,6 +83,7 @@ Declined section with the reason)
 | GK-033 | Decide whether to adopt ADR-0002's persisted postings | MED | G | L | todo | — |
 | GK-031 | Published eval figures are known-stale and need regenerating | LOW | — | S | todo | — |
 | GK-034 | Partial vector loss is undetected; dense search returns incomplete results as success | MED | — | M | todo | — |
+| GK-035 | Split `LanceDBVectorStore` out of `index/dense.py` | LOW | — | S | todo | — |
 
 ---
 
@@ -374,3 +375,90 @@ reason).
       shown to fail against the reverted source per SPEC.md §8.
 - [ ] `KNOWN_LIMITATIONS.md` names the vector-loss route next to the upgrade route until
       this lands, and is updated to match when it does.
+
+**Recommended design (2026-12-17, input to the ADR, not a decision)**
+
+A count check fails here because SQLite records whether a document's *content*
+changed and never whether its *vectors* were written. The half-dense upgrade and
+partial loss therefore look the same to every check that reads only totals. The seam
+that separates them is a per-document dense marker, written in the same transaction
+as the chunks it describes:
+
+1. **Schema.** Add a nullable `documents.dense_identity` column that holds the
+   manifest's identity key when the indexer wrote vectors for that document.
+   `replace_document` takes it as a keyword and writes it inside its existing
+   one-commit transaction. The class ordering invariant already runs
+   `vector_store.add` first, so the marker can only ever describe vectors that were
+   written. A BM25-only write leaves it `NULL`. This bumps `SCHEMA_VERSION`, and a
+   legacy store reads every row as `NULL`, which is the half-dense reading and so
+   the safe default.
+2. **Protocol.** Add `count_by_document() -> dict[str, int]` to
+   `VectorStoreProtocol` and wire it through `assert_signature_parity`. LanceDB
+   answers it from one scan of the `document_id` column and `InMemoryVectorStore`
+   from its rows. Both cost O(vectors), the same order as the BM25 rebuild that
+   `open()` already pays.
+3. **Detection.** `verify_dense_side_present` compares vector count with chunk count
+   for every document whose marker is set. A shortfall there is loss, not an upgrade,
+   so it raises `StorageError` exactly as total loss does today. A document with a
+   `NULL` marker belongs to the tolerated half-dense set and never trips the check.
+4. **Reporting.** `index_status` gains `documents_embedded` and
+   `documents_missing_vectors`, so the half-dense state is visible without being
+   refused.
+5. **Repair.** `grk ingest --dense --repair-dense` re-embeds the stored chunks of
+   every document whose marker is `NULL` or whose count fell short, without
+   re-chunking. An explicit flag rather than a change to the skip key keeps
+   ADR-0009's fingerprint and ADR-0008's refusal of an implicit re-embed intact.
+
+This design takes the first option above for marked documents, the second for
+unmarked ones and the third behind a flag, so the ADR does not have to choose one
+exclusively. It also closes the no-backfill limitation for the BM25-to-dense
+upgrade. Effort moves toward L: a schema migration, a protocol member, a CLI flag
+and the regression test that deletes a subset of vectors.
+
+### GK-035 — Split `LanceDBVectorStore` out of `index/dense.py`
+
+- **Severity** LOW · **Effort** S · **ADR** required (note 1 above `core_subset` in
+  `pyproject.toml` defers the split to its own record) · **Verified**
+- **Where** `src/groundkit/index/dense.py`; `[tool.groundkit.coverage].core_subset`
+
+`dense.py` mixes two things the `core_subset` gate should measure apart. The shared
+scoring helpers and `InMemoryVectorStore` are core, and `LanceDBVectorStore` sits
+behind the optional `dense` extra. Gated as one file, well-covered LanceDB lines can
+mask a thin in-memory path, or the reverse, and the gate cannot tell. Note 1 records
+that cost and names the split as the clean fix. The safeguard today is a convention:
+`lancedb` is pinned in the `dev` group.
+
+**Recommended layout**
+
+- `index/vector_scoring.py` (new, gated): `_validate_add_shapes`,
+  `_dimension_mismatch_error`, `_clamp_score`, `_cosine_similarity`,
+  `_matches_filter`, `_sort_by_score`, `_validate_document_id` and
+  `_build_delete_predicate`. All are pure, and together they hold both ADR-0001
+  hazard guards, so the hazard-5 predicate builder stays gated even though only
+  LanceDB calls it.
+- `index/dense.py` (gated): `InMemoryVectorStore` and `verify_dense_side_present`,
+  plus re-exports of `LanceDBVectorStore`, `VectorIndexFallbackError` and
+  `assert_search_uses_vector_index`. Every current `from groundkit.index.dense
+  import ...` keeps working, across `src/`, `scripts/`, `evals/` and the test
+  suite.
+- `index/lance_store.py` (new, outside `core_subset`, argued in a new note like
+  `telemetry.py`'s): `_import_lancedb`, the schema and row helpers,
+  `LanceDBVectorStore` and the ANN-plan check. The whole-package gate and
+  `tests/test_dense.py`'s LanceDB classes cover it.
+
+Imports run one way. `dense.py` imports from `lance_store.py`, and `lance_store.py`
+imports the shared helpers from `vector_scoring.py`, never from `dense.py`, so no
+cycle forms. `lancedb` stays a lazy import inside `_import_lancedb`, so
+`import groundkit.index.dense` still needs no extra. `dense.py` binds the shared
+helpers as module globals, so `tests/test_dense.py`'s monkeypatch of
+`dense_module._cosine_similarity` keeps reaching the in-memory path.
+
+**Acceptance criteria**
+
+- [ ] An ADR records the split and the `core_subset` change, and note 1 in
+      `pyproject.toml` is rewritten to match.
+- [ ] Public imports are unchanged: the existing suite passes with no import edits
+      outside `index/`, and `docs/reference/indexing.md` renders the new modules.
+- [ ] `assert_signature_parity(VectorStoreProtocol, LanceDBVectorStore)` still passes.
+- [ ] Both gates hold, with `index/vector_scoring.py` and `index/dense.py` each
+      clearing the core-subset floor on their own.
