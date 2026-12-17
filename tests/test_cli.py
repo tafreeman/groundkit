@@ -1944,3 +1944,76 @@ def test_ingest_reports_a_pruned_document(
         "ingested: 1 files seen, 0 indexed, 0 unchanged, 0 chunks written, "
         "1 removed (source now empty or gone)\n"
     )
+
+
+def test_a_failed_runtime_open_closes_the_embedder_it_built(
+    tmp_path: Path,
+    corpus: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GK-032's class in ``cli.py``: ``_open_read_runtime``'s ``except``.
+
+    The embedder is built before ``CollectionRuntime.open`` runs, and the
+    caller receives it only on success. When the open fails, that ``except``
+    is the only thing that closes the provider's HTTP client. The collection
+    exists, so the refusal comes from the store open itself, past the
+    existence check.
+    """
+    idx = str(tmp_path / "idx")
+    main(["ingest", str(corpus), "--index-dir", idx])
+    capsys.readouterr()
+
+    closed: list[bool] = []
+    real_build_embedder = embeddings_module.build_embedder
+
+    class _ClosableEmbedder:
+        def __init__(self, real: EmbeddingProtocol) -> None:
+            self._real = real
+
+        @property
+        def provider(self) -> str:
+            return self._real.provider
+
+        @property
+        def model_name(self) -> str:
+            return self._real.model_name
+
+        @property
+        def dimensions(self) -> int:
+            return self._real.dimensions
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            return await self._real.embed(texts)
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    def _build(config: EmbeddingConfig) -> _ClosableEmbedder:
+        return _ClosableEmbedder(real_build_embedder(config))
+
+    class _UnopenableStore:
+        @staticmethod
+        async def open(index_dir: Path, collection: str) -> SQLiteMetadataStore:
+            del index_dir, collection
+            raise StorageError("store refused to open")
+
+    monkeypatch.setattr("groundkit.cli.build_embedder", _build)
+    monkeypatch.setattr("groundkit.runtime.SQLiteMetadataStore", _UnopenableStore)
+
+    exit_code = main(
+        [
+            "search",
+            "reciprocal rank fusion",
+            "--index-dir",
+            idx,
+            "--mode",
+            "dense",
+            "--embed-provider",
+            "inmemory",
+        ]
+    )
+
+    assert exit_code == 1
+    assert "store refused to open" in capsys.readouterr().err
+    assert closed == [True]
