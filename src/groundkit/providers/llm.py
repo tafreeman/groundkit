@@ -86,10 +86,12 @@ completion — is a rejection, never a coercion, for the same reason.
 from __future__ import annotations
 
 import abc
+import ipaddress
 import logging
 import os
 from collections.abc import Sequence
 from typing import ClassVar, Final, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -667,6 +669,23 @@ class RedactingChat:
             await aclose()
 
 
+def _is_loopback_url(base_url: str) -> bool:
+    """Whether *base_url* names this machine: ``localhost`` or a loopback literal.
+
+    Any other host name counts as remote, even one that resolves to loopback,
+    because the answer must not depend on DNS at construction time.
+    """
+    host = urlsplit(base_url).hostname
+    if host is None:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) -> ChatProtocol:
     """Construct the chat provider named by ``config.provider``, wrapping for redaction as required.
 
@@ -679,13 +698,13 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
     docstring for why :class:`ScriptedChatProvider` is never reachable
     through this factory).
 
-    ``"ollama"`` returns a bare, unwrapped :class:`OllamaChat` by default:
-    local mode sends nothing anywhere (SPEC.md §7 / ADR-0017 decision 4), so
-    there is nothing a redaction pass would protect and wrapping it would only
-    add a ``Redactor`` pass to every call for no benefit. ADR-0017 also makes
-    redaction available opt-in for Ollama, so a caller that passes
-    *redaction* gets the same :class:`RedactingChat` wrapper the cloud path
-    always gets.
+    ``"ollama"`` on a loopback ``base_url`` returns a bare, unwrapped
+    :class:`OllamaChat` by default: local mode sends nothing anywhere
+    (SPEC.md §7 / ADR-0017 decision 4), so there is nothing a redaction pass
+    would protect. Off loopback the prompt leaves the machine, so Ollama is
+    wrapped in :class:`RedactingChat` with the default patterns (ADR-0028).
+    A caller that passes *redaction* gets the wrapper with that config on
+    either address (ADR-0017's opt-in).
 
     ``"openai_compatible"`` always returns an :class:`OpenAICompatChat`
     wrapped in :class:`RedactingChat` — **never bare**. There is no
@@ -700,13 +719,13 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
             defaults to a fresh
             :class:`~groundkit.providers.redaction.RedactionConfig` over
             :data:`~groundkit.providers.redaction.DEFAULT_PATTERNS` when
-            omitted. For ``"ollama"`` it is the opt-in: omitted means bare,
-            given means wrapped.
+            omitted. For ``"ollama"`` it is the opt-in on loopback, and
+            replaces the default patterns off loopback.
 
     Returns:
         The provider matching ``config.provider`` — wrapped in
         :class:`RedactingChat` for ``"openai_compatible"``, and for
-        ``"ollama"`` only when *redaction* is given.
+        ``"ollama"`` when *redaction* is given or ``base_url`` is not loopback.
 
     Raises:
         ConfigurationError: The effective redaction config carries an
@@ -727,7 +746,11 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
             timeout=config.timeout_seconds,
         )
         if redaction is None:
-            return local
+            if _is_loopback_url(config.base_url):
+                return local
+            # ADR-0028: off loopback, the prompt leaves the machine, so the
+            # cloud path's reason for redaction applies to Ollama too.
+            redaction = RedactionConfig()
         if not redaction.patterns:
             raise ConfigurationError(
                 "chat provider 'ollama' was given a redaction config with no patterns; "

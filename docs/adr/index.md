@@ -91,6 +91,7 @@ surface.
 | [ADR-0017](ADR-0017-chat-seam-and-redaction-boundary.md) | One narrow chat seam, implemented directly, with redaction wrapped around it | Accepted |
 | [ADR-0018](ADR-0018-llm-output-is-validated-never-trusted.md) | LLM output is validated, never trusted: cited synthesis, the echo check, and an advisory judge | Accepted |
 | [ADR-0019](ADR-0019-grk-answer-and-no-synthesis-on-the-service-surface.md) | Synthesis lands as `grk answer`, and does not reach the service surface | Accepted |
+| [ADR-0028](ADR-0028-a-remote-ollama-chat-is-redacted-by-default.md) | A remote Ollama chat provider is redacted by default | Proposed |
 
 ## Infrastructure & observability
 
