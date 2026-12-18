@@ -39,10 +39,10 @@ path where the process reaches out to an address you gave it (URL ingestion, row
 
 | # | Path | What leaves | Default | Redacted? |
 |---|------|-------------|---------|-----------|
-| 1 | `OllamaEmbedder` | Chunk text at ingest; query text at search | **On**, loopback only | No, and it does not leave the machine |
+| 1 | `OllamaEmbedder` | Chunk text at ingest; query text at search | **On**, loopback only | No. At the default loopback `base_url` it does not leave the machine |
 | 2 | `OpenAICompatibleEmbedder` | Chunk text at ingest; query text at search | Off (opt-in) | **No. Deliberate deviation, ADR-0017 decision 5** |
 | 3 | `CrossEncoderReranker` model load | Model *name* only, to a model host | Off (`rerank` extra) | N/A, no content in the request |
-| 4 | `OllamaChat` (`grk answer`, `grk eval --synthesis`) | Query, retrieved chunk text, candidate answers: whatever the rewrite/synthesis/judge prompt carries | Off (opt-in commands), loopback only | No, and it does not leave the machine |
+| 4 | `OllamaChat` (`grk answer`, `grk eval --synthesis`) | Query, retrieved chunk text, candidate answers: whatever the rewrite/synthesis/judge prompt carries | Off (opt-in commands), loopback only | No. At the default loopback `base_url` it does not leave the machine |
 | 5 | `OpenAICompatChat`, always inside `RedactingChat` | The same prompt text, after the pattern pass | Off (opt-in) | **Pattern-based**: structural values by default, person names only via configured patterns |
 | 6 | `UrlLoader` (`grk ingest <url>`, ADR-0016 Wave 4) | The URL itself (host, path, query string) to whatever endpoint it resolves to. Inbound fetch, not content egress: nothing from your existing corpus is sent | On whenever a URL is ingested (opt-in per invocation) | N/A, no content to redact; guarded by the SSRF checks in section 6 |
 
@@ -111,6 +111,15 @@ egress point, the inventory above lists providers rather than features.
 **Local (`OllamaChat`, the default):** the prompt is sent to loopback verbatim, as in
 row 1. It does not leave the machine, so a redaction pass would add cost for no benefit
 (ADR-0017).
+
+!!! note "Redaction follows the provider name, not the address"
+
+    `build_chat` wraps only `openai_compatible` in `RedactingChat`. An `ollama` chat config
+    is never redacted, whatever its `base_url` says, and Ollama endpoints may resolve to a
+    private address (the class-scoped exception, ADR-0014 decision 10). Point
+    `ChatConfig.base_url` at a remote Ollama host and every rewrite, synthesis and judge
+    prompt reaches that host verbatim, while your config still reads
+    `provider = "ollama"`. As with embeddings, the URL is the boundary.
 
 **Cloud (`OpenAICompatChat`):** `build_chat` always wraps it in `RedactingChat`. There is
 no bare-cloud-chat path and no opt-out flag, and a cloud chat config with an explicitly
