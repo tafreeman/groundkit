@@ -123,8 +123,57 @@ def adapt_beir_dataset(
     query_records = _load_jsonl(source / "queries.jsonl")
     qrels = _load_qrels(source / "qrels" / f"{split}.tsv")
 
+    texts = _read_documents(corpus_records)
+    queries = _read_queries(query_records)
+    _check_qrels(qrels, texts=texts, queries=queries, split=split)
+
+    _reject_case_colliding_document_ids(texts)
+    _require_directory_or_absent(destination, "output")
+    # Checked here, beside the other destination checks and *before* any
+    # document is written. `judgments.jsonl` is opened only after the whole
+    # corpus has landed, so a directory sitting at that path raised
+    # IsADirectoryError with the output already populated -- a traceback and a
+    # half-written dataset, from the one module whose contract is that a
+    # rejected input leaves nothing behind.
+    _require_absent_or_file(destination / "judgments.jsonl", "judgments")
+    # Resolved *here* too, not at the open() below. Containment was the last
+    # check standing between a symlinked judgments path and the filesystem, and
+    # it ran after the corpus loop -- so the escape it caught, it caught with
+    # every document already on disk, and reported as a raw ValueError rather
+    # than an EvalError. Both halves of that are wrong for a module whose
+    # contract is that a rejected input writes nothing. Binding the path now
+    # makes the ordering structural instead of resting on the argument that a
+    # literal filename cannot escape.
+    judgments_path = _contained(destination / "judgments.jsonl", destination, "judgments")
+
+    corpus_dir = destination / "corpus"
+    _require_empty_corpus_dir(corpus_dir)
+    _write_documents(texts, corpus_dir, destination)
+    _write_judgments(judgments_path, qrels, queries=queries, texts=texts)
+
+    # Reuse the harness's authoritative schema/path/order checks on our output.
+    load_judgments(judgments_path)
+    return BeirAdaptationReport(
+        source_dir=str(source),
+        output_dir=str(destination),
+        split=split,
+        document_count=len(texts),
+        query_count=len(qrels),
+        relevance_pair_count=sum(len(document_ids) for document_ids in qrels.values()),
+        total_characters=sum(len(text) for text in texts.values()),
+        corpus_dir=str(corpus_dir),
+        judgments_path=str(judgments_path),
+    )
+
+
+def _read_documents(records: list[dict[str, Any]]) -> dict[str, str]:
+    """Validate the corpus rows and return each document's text by id.
+
+    The text is the title and body joined by ``_TITLE_SEPARATOR``, or the body
+    alone when there is no title.
+    """
     texts: dict[str, str] = {}
-    for position, record in enumerate(corpus_records, start=1):
+    for position, record in enumerate(records, start=1):
         document_id = _required_string(record, "_id", context=f"corpus row {position}")
         _validate_identifier(document_id, subject="document", becomes_a_filename=True)
         if document_id in texts:
@@ -135,9 +184,13 @@ def adapt_beir_dataset(
         if not text:
             raise EvalError(f"BEIR document {document_id!r} has no title or text")
         texts[document_id] = text
+    return texts
 
+
+def _read_queries(records: list[dict[str, Any]]) -> dict[str, str]:
+    """Validate the query rows and return each query's text by id."""
     queries: dict[str, str] = {}
-    for position, record in enumerate(query_records, start=1):
+    for position, record in enumerate(records, start=1):
         query_id = _required_string(record, "_id", context=f"query row {position}")
         _validate_identifier(query_id, subject="query", becomes_a_filename=False)
         if query_id in queries:
@@ -146,7 +199,17 @@ def adapt_beir_dataset(
         if not query:
             raise EvalError(f"BEIR query {query_id!r} is empty")
         queries[query_id] = query
+    return queries
 
+
+def _check_qrels(
+    qrels: dict[str, set[str]],
+    *,
+    texts: dict[str, str],
+    queries: dict[str, str],
+    split: str,
+) -> None:
+    """Refuse qrels that name unknown rows, are empty, or use inadmissible query ids."""
     missing_documents = sorted(
         {doc_id for doc_ids in qrels.values() for doc_id in doc_ids} - texts.keys()
     )
@@ -171,27 +234,9 @@ def adapt_beir_dataset(
             "would reject on load."
         )
 
-    _reject_case_colliding_document_ids(texts)
-    _require_directory_or_absent(destination, "output")
-    # Checked here, beside the other destination checks and *before* any
-    # document is written. `judgments.jsonl` is opened only after the whole
-    # corpus has landed, so a directory sitting at that path raised
-    # IsADirectoryError with the output already populated -- a traceback and a
-    # half-written dataset, from the one module whose contract is that a
-    # rejected input leaves nothing behind.
-    _require_absent_or_file(destination / "judgments.jsonl", "judgments")
-    # Resolved *here* too, not at the open() below. Containment was the last
-    # check standing between a symlinked judgments path and the filesystem, and
-    # it ran after the corpus loop -- so the escape it caught, it caught with
-    # every document already on disk, and reported as a raw ValueError rather
-    # than an EvalError. Both halves of that are wrong for a module whose
-    # contract is that a rejected input writes nothing. Binding the path now
-    # makes the ordering structural instead of resting on the argument that a
-    # literal filename cannot escape.
-    judgments_path = _contained(destination / "judgments.jsonl", destination, "judgments")
 
-    corpus_dir = destination / "corpus"
-    _require_empty_corpus_dir(corpus_dir)
+def _write_documents(texts: dict[str, str], corpus_dir: Path, destination: Path) -> None:
+    """Write one file per document, each containment-checked against ``destination``."""
     corpus_dir.mkdir(parents=True, exist_ok=True)
     for document_id, text in sorted(texts.items()):
         # `_validate_identifier` already makes an escape unrepresentable; the
@@ -209,6 +254,15 @@ def adapt_beir_dataset(
         document_path = _contained(corpus_dir / filename, destination, "document")
         document_path.write_text(text, encoding="utf-8", newline="\n")
 
+
+def _write_judgments(
+    judgments_path: Path,
+    qrels: dict[str, set[str]],
+    *,
+    queries: dict[str, str],
+    texts: dict[str, str],
+) -> None:
+    """Write one judgment per query, each gold quote being the whole document text."""
     with judgments_path.open("w", encoding="utf-8", newline="\n") as handle:
         for query_id in sorted(qrels):
             row = {
@@ -221,20 +275,6 @@ def adapt_beir_dataset(
                 ],
             }
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    # Reuse the harness's authoritative schema/path/order checks on our output.
-    load_judgments(judgments_path)
-    return BeirAdaptationReport(
-        source_dir=str(source),
-        output_dir=str(destination),
-        split=split,
-        document_count=len(texts),
-        query_count=len(qrels),
-        relevance_pair_count=sum(len(document_ids) for document_ids in qrels.values()),
-        total_characters=sum(len(text) for text in texts.values()),
-        corpus_dir=str(corpus_dir),
-        judgments_path=str(judgments_path),
-    )
 
 
 def _reject_case_colliding_document_ids(texts: dict[str, str]) -> None:

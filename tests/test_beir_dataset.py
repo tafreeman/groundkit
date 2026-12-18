@@ -591,3 +591,8 @@ def test_a_judgments_path_that_is_a_directory_is_refused_before_any_write(
         adapt_beir_dataset(source, output)
 
     assert not (output / "corpus").exists()
+
+
+# The adapter runs in three steps: read and validate the records, check the
+# qrels against them, then write. Each step is checked here without a disk,
+# so a failure names the step rather than the whole adaptation.
