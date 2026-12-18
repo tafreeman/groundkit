@@ -73,21 +73,24 @@ from groundkit import __version__
 from groundkit.config import ChunkingConfig, RetrievalConfig
 from groundkit.errors import ConfigurationError, EvalError, GroundkitError
 from groundkit.evals.corpus import (
-    chunk_overlaps_span,
     load_judgments,
     read_corpus_doc,
     resolve_gold_span,
 )
 from groundkit.evals.schema import (
     EvalReport,
-    GoldSpanResult,
     QueryResult,
     RunConfig,
     RunMetadata,
     StageName,
     StageResult,
 )
-from groundkit.evals.scoring import _build_stage_result, _evaluate_judgment, _JudgmentGold
+from groundkit.evals.scoring import (
+    _build_gold,
+    _build_stage_result,
+    _evaluate_judgment,
+    _JudgmentGold,
+)
 from groundkit.evals.scoring import _percentile as _percentile
 from groundkit.evals.synthesis_eval import run_synthesis_eval
 from groundkit.identity import identity_of, validate_dense_pair
@@ -1152,67 +1155,6 @@ def write_report(report: EvalReport, output_path: Path) -> None:
         output_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     except OSError as exc:
         raise EvalError(f"Cannot write eval report to {str(output_path)!r}: {exc}") from exc
-
-
-def _build_gold(
-    judgment: Judgment,
-    resolved_gold_spans: list[tuple[GoldSpan, int, int]],
-    *,
-    chunks_by_document: dict[str, list[Chunk]],
-    relpath_to_document_id: dict[str, str],
-) -> _JudgmentGold:
-    """Resolve one judgment's ground truth against the persisted chunk set.
-
-    Ground truth is built from every persisted chunk whose document matches
-    a gold span's document and whose offsets overlap that span —
-    deliberately over *all* chunks in ``chunks_by_document``, not just the
-    chunks some retrieval call happens to return, so nDCG's IDCG reflects
-    the true count of relevant chunks rather than being capped by ``top_k``.
-
-    Computed once per judgment and shared across stages: it depends only on
-    the corpus and the judgments, so a per-stage recomputation would be both
-    wasted work and an opportunity for two stages to disagree about what
-    counted as relevant.
-
-    Args:
-        judgment: The judgment to resolve.
-        resolved_gold_spans: ``(gold_span, start, end)`` triples, one per
-            ``judgment.gold`` entry, already resolved against the corpus
-            text before ingestion.
-        chunks_by_document: Every persisted chunk, grouped by
-            ``document_id``.
-        relpath_to_document_id: Corpus-relative posix path ->
-            ``document_id``, for looking up a gold span's document.
-
-    Returns:
-        The judgment's :class:`_JudgmentGold`.
-
-    Raises:
-        EvalError: A gold span's document has no corresponding entry among
-            the indexed corpus documents — it was never actually persisted,
-            so ground truth cannot be computed.
-    """
-    chunk_ids: set[str] = set()
-    spans: list[GoldSpanResult] = []
-    for gold_span, start, end in resolved_gold_spans:
-        spans.append(
-            GoldSpanResult(
-                document=gold_span.doc,
-                start_offset=start,
-                end_offset=end,
-                quote=gold_span.quote,
-            )
-        )
-        document_id = relpath_to_document_id.get(gold_span.doc)
-        if document_id is None:
-            raise EvalError(
-                f"judgment {judgment.query_id!r}: gold document {gold_span.doc!r} "
-                "was not found among the indexed corpus documents"
-            )
-        for chunk in chunks_by_document.get(document_id, []):
-            if chunk_overlaps_span(chunk.start_offset, chunk.end_offset, (start, end)):
-                chunk_ids.add(chunk.chunk_id)
-    return _JudgmentGold(chunk_ids=chunk_ids, spans=spans)
 
 
 def _hash_corpus(corpus_root: Path) -> str:

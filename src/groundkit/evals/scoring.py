@@ -7,10 +7,11 @@ Holds the scoring half of the eval harness, split out of
   :class:`~groundkit.evals.schema.QueryResult` lists): the mean metric set, the
   per-category breakdown, the nearest-rank latency percentiles and the assembled
   :class:`~groundkit.evals.schema.StageResult`.
-- **Per-query scoring**: :class:`_JudgmentGold` (one judgment's resolved ground
-  truth), :func:`_fetch_stage_results` (retrieve, and rerank if configured, for
-  one query) and :func:`_evaluate_judgment` (score one judgment against a live
-  retriever).
+- **Ground truth**: :class:`_JudgmentGold` (one judgment's resolved ground
+  truth) and :func:`_build_gold` (resolves it against the persisted chunks).
+- **Per-query scoring**: :func:`_fetch_stage_results` (retrieve, and rerank if
+  configured, for one query) and :func:`_evaluate_judgment` (score one judgment
+  against a live retriever).
 
 :mod:`groundkit.evals.runner` keeps the orchestration (corpus preparation,
 indexing, report assembly) and imports from here; this module never imports the
@@ -25,6 +26,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, NamedTuple
 
 from groundkit.errors import EvalError
+from groundkit.evals.corpus import chunk_overlaps_span
 from groundkit.evals.metrics import (
     NDCG_K,
     RECALL_K_VALUES,
@@ -47,8 +49,8 @@ from groundkit.retrieval.search import MAX_TOP_K
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from groundkit.contracts import RetrievalResult
-    from groundkit.evals.corpus import Judgment
+    from groundkit.contracts import Chunk, RetrievalResult
+    from groundkit.evals.corpus import GoldSpan, Judgment
     from groundkit.retrieval.protocols import RerankerProtocol
     from groundkit.retrieval.search import Retriever, SearchMode
 
@@ -185,6 +187,67 @@ class _JudgmentGold(NamedTuple):
 
     chunk_ids: set[str]
     spans: list[GoldSpanResult]
+
+
+def _build_gold(
+    judgment: Judgment,
+    resolved_gold_spans: list[tuple[GoldSpan, int, int]],
+    *,
+    chunks_by_document: dict[str, list[Chunk]],
+    relpath_to_document_id: dict[str, str],
+) -> _JudgmentGold:
+    """Resolve one judgment's ground truth against the persisted chunk set.
+
+    Ground truth is built from every persisted chunk whose document matches
+    a gold span's document and whose offsets overlap that span —
+    deliberately over *all* chunks in ``chunks_by_document``, not just the
+    chunks some retrieval call happens to return, so nDCG's IDCG reflects
+    the true count of relevant chunks rather than being capped by ``top_k``.
+
+    Computed once per judgment and shared across stages: it depends only on
+    the corpus and the judgments, so a per-stage recomputation would be both
+    wasted work and an opportunity for two stages to disagree about what
+    counted as relevant.
+
+    Args:
+        judgment: The judgment to resolve.
+        resolved_gold_spans: ``(gold_span, start, end)`` triples, one per
+            ``judgment.gold`` entry, already resolved against the corpus
+            text before ingestion.
+        chunks_by_document: Every persisted chunk, grouped by
+            ``document_id``.
+        relpath_to_document_id: Corpus-relative posix path ->
+            ``document_id``, for looking up a gold span's document.
+
+    Returns:
+        The judgment's :class:`_JudgmentGold`.
+
+    Raises:
+        EvalError: A gold span's document has no corresponding entry among
+            the indexed corpus documents — it was never actually persisted,
+            so ground truth cannot be computed.
+    """
+    chunk_ids: set[str] = set()
+    spans: list[GoldSpanResult] = []
+    for gold_span, start, end in resolved_gold_spans:
+        spans.append(
+            GoldSpanResult(
+                document=gold_span.doc,
+                start_offset=start,
+                end_offset=end,
+                quote=gold_span.quote,
+            )
+        )
+        document_id = relpath_to_document_id.get(gold_span.doc)
+        if document_id is None:
+            raise EvalError(
+                f"judgment {judgment.query_id!r}: gold document {gold_span.doc!r} "
+                "was not found among the indexed corpus documents"
+            )
+        for chunk in chunks_by_document.get(document_id, []):
+            if chunk_overlaps_span(chunk.start_offset, chunk.end_offset, (start, end)):
+                chunk_ids.add(chunk.chunk_id)
+    return _JudgmentGold(chunk_ids=chunk_ids, spans=spans)
 
 
 async def _fetch_stage_results(
