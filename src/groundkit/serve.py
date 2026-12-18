@@ -19,7 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from groundkit.cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
+from groundkit._cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
 from groundkit.config import RetrievalConfig
 from groundkit.errors import ConfigurationError
 from groundkit.index.dense import LanceDBVectorStore
