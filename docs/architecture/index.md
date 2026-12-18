@@ -28,6 +28,11 @@ evals/ (package)    deterministic metrics engine
 cli                 grk
 ```
 
+Packages sit in six layers (kernel, core, providers, answer-evals, service, cli) and
+dependencies point downward only: `tests/test_layer_contract.py` fails when any import,
+including one under `TYPE_CHECKING`, reaches a layer its rule does not allow, reading the
+layer map from `.archify/analysis.config.json`, the same file Archify analyzes with.
+
 Every component boundary is a `typing.Protocol` seam with a conformance test.
 The predecessor project allowed its implementations to drift from their interfaces
 because nothing checked them, and [ADR-0001](../adr/ADR-0001-promote-vs-rewrite.md)
