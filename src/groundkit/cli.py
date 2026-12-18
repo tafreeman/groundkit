@@ -944,7 +944,8 @@ def _print_answer_report(report: AnswerReport) -> None:
             print(f"  reasoning: {report.verdict.reasoning}")
 
 
-async def _cmd_eval(args: argparse.Namespace) -> int:
+def _validate_eval_flags(args: argparse.Namespace) -> None:
+    """Fail closed on `grk eval` flag combinations, before anything is constructed."""
     # Both bounds are checked before anything is constructed or ingested. The
     # upper one matters most on the dense path: without it, an out-of-range
     # --top-k embeds the whole corpus and only then gets rejected inside the
@@ -991,6 +992,10 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
             "--judge requires --synthesis; without --synthesis there is no "
             "synthesized answer for the judge to evaluate"
         )
+
+
+async def _cmd_eval(args: argparse.Namespace) -> int:
+    _validate_eval_flags(args)
 
     judgments_path = Path(args.judgments) if args.judgments else default_judgments()
     corpus_dir = Path(args.corpus_dir) if args.corpus_dir else default_corpus_dir()
