@@ -1,0 +1,164 @@
+{
+  "exclude": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/coverage/**",
+    "**/*.d.ts",
+    "**/.venv/**",
+    "**/venv/**",
+    "**/site-packages/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**",
+    "**/.git/**",
+    "**/_archive/**",
+    ".claude/**",
+    ".archify/**",
+    "_bmad/**",
+    "_bmad-output/**",
+    ".bmad-loop/**",
+    "runs/**",
+    "output/**",
+    "artifacts/**",
+    "site/**",
+    "_audit/**",
+    "docs/**"
+  ],
+  "modules": {
+    "groups": {
+      "kernel": [
+        "src/groundkit/__init__.py",
+        "src/groundkit/errors.py",
+        "src/groundkit/config.py",
+        "src/groundkit/contracts.py",
+        "src/groundkit/telemetry.py",
+        "src/groundkit/snapshots.py",
+        "src/groundkit/extraction.py",
+        "src/groundkit/utils/**",
+        "src/groundkit/providers/__init__.py",
+        "src/groundkit/providers/protocols.py",
+        "src/groundkit/index/protocols.py",
+        "src/groundkit/ingestion/protocols.py",
+        "src/groundkit/retrieval/protocols.py"
+      ],
+      "core": [
+        "src/groundkit/index/**",
+        "src/groundkit/ingestion/**",
+        "src/groundkit/indexer.py",
+        "src/groundkit/identity.py",
+        "src/groundkit/retrieval/**",
+        "src/groundkit/runtime.py"
+      ],
+      "providers": [
+        "src/groundkit/providers/**"
+      ],
+      "answer-evals": [
+        "src/groundkit/answer.py",
+        "src/groundkit/evals/**",
+        "evals/**",
+        "scripts/**"
+      ],
+      "service": [
+        "src/groundkit/service/**"
+      ],
+      "cli": [
+        "src/groundkit/cli.py",
+        "src/groundkit/serve.py",
+        "src/groundkit/_cli_common.py"
+      ]
+    }
+  },
+  "boundaries": {
+    "layers": {
+      "kernel": [
+        "src/groundkit/__init__.py",
+        "src/groundkit/errors.py",
+        "src/groundkit/config.py",
+        "src/groundkit/contracts.py",
+        "src/groundkit/telemetry.py",
+        "src/groundkit/snapshots.py",
+        "src/groundkit/extraction.py",
+        "src/groundkit/utils/**",
+        "src/groundkit/providers/__init__.py",
+        "src/groundkit/providers/protocols.py",
+        "src/groundkit/index/protocols.py",
+        "src/groundkit/ingestion/protocols.py",
+        "src/groundkit/retrieval/protocols.py"
+      ],
+      "core": [
+        "src/groundkit/index/**",
+        "src/groundkit/ingestion/**",
+        "src/groundkit/indexer.py",
+        "src/groundkit/identity.py",
+        "src/groundkit/retrieval/**",
+        "src/groundkit/runtime.py"
+      ],
+      "providers": [
+        "src/groundkit/providers/**"
+      ],
+      "answer-evals": [
+        "src/groundkit/answer.py",
+        "src/groundkit/evals/**",
+        "evals/**",
+        "scripts/**"
+      ],
+      "service": [
+        "src/groundkit/service/**"
+      ],
+      "cli": [
+        "src/groundkit/cli.py",
+        "src/groundkit/serve.py",
+        "src/groundkit/_cli_common.py"
+      ]
+    },
+    "rules": [
+      {
+        "from": "kernel",
+        "allow": [],
+        "reason": "shared kernel: errors, config, contracts, utils and the Protocol ports import nothing above them"
+      },
+      {
+        "from": "core",
+        "allow": [
+          "kernel"
+        ],
+        "reason": "deterministic core (index, ingestion, retrieval, runtime) never reaches the LLM/embedding adapters, the answer flow, evals or a surface (SPEC 2, ADR-0017)"
+      },
+      {
+        "from": "providers",
+        "allow": [
+          "kernel"
+        ],
+        "reason": "model adapters depend on the kernel only; they do not reach into retrieval or storage"
+      },
+      {
+        "from": "answer-evals",
+        "allow": [
+          "kernel",
+          "core",
+          "providers"
+        ],
+        "reason": "answer flow and eval harness compose core with providers; neither may import a surface"
+      },
+      {
+        "from": "service",
+        "allow": [
+          "kernel",
+          "core"
+        ],
+        "reason": "read-only service surface: no providers, answer, evals or write path (ADR-0014, ADR-0019)"
+      },
+      {
+        "from": "cli",
+        "allow": [
+          "kernel",
+          "core",
+          "providers",
+          "answer-evals",
+          "service"
+        ],
+        "reason": "cli is the composition root and may reach every layer"
+      }
+    ]
+  }
+}
