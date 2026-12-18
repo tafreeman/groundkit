@@ -52,6 +52,11 @@ relative-`--index-dir` crash. Nothing is published under this version.
 
 ### Fixed
 
+- The outbound endpoint guard now refuses IPv6 site-local addresses
+  (`fec0::/10`). RFC 3879 deprecated the range, but networks still route it,
+  and `ipaddress` counts it neither private nor reserved, so a provider URL or
+  a hostname resolving to `fec0::1` passed as public. It is now `"private"`,
+  like `fc00::/7`.
 - A directory ingest no longer prunes a document whose file still exists. The
   walk skips hidden directories and extensions the loader does not accept, and
   the prune pass treated "not walked" as "gone", so `grk ingest .notes/a.md`

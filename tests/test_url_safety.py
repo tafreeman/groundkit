@@ -151,6 +151,7 @@ _UNSAFE_LITERALS: Sequence[tuple[str, str]] = [
     ("::ffff:10.0.0.1", "IPv4-mapped RFC1918 private"),
     ("fc00::1", "unique local address (IPv6 private)"),
     ("fe80::1", "IPv6 link-local"),
+    ("fec0::1", "deprecated IPv6 site-local"),
     ("169.254.169.254", "cloud metadata endpoint (link-local)"),
     ("100.64.0.1", "RFC6598 shared/carrier-grade-NAT address space"),
     ("0.0.0.0", "unspecified IPv4"),  # noqa: S104 - address-classification fixture, not a bind
@@ -239,6 +240,14 @@ class TestClassifyAddressIsInterpreterIndependent:
 
     def test_the_ipv6_documentation_range_is_private_on_every_supported_version(self) -> None:
         assert classify_address("3fff::1") == "private"
+
+    @pytest.mark.parametrize("literal", ["fec0::1", "feff:ffff::1"])
+    def test_deprecated_ipv6_site_local_is_private(self, literal: str) -> None:
+        """RFC 3879 deprecated fec0::/10 but networks still route it, and
+        ``ipaddress`` counts it neither private nor reserved, so without its
+        own check it reads as safe. ``"private"``, like fc00::/7, so the
+        compose-network allowance treats both internal IPv6 ranges alike."""
+        assert classify_address(literal) == "private"
 
     def test_the_private_endpoint_allowance_does_not_admit_a_metadata_address(self) -> None:
         """The allowance admits "private" for a compose-network Ollama. A
