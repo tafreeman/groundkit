@@ -1,6 +1,6 @@
 # ADR-0028 — A remote Ollama chat provider is redacted by default
 
-- **Status:** Proposed
+- **Status:** Accepted (owner, 2026-12-18)
 - **Amends:** ADR-0017 decision 4 ("`build_chat` decides, and the operator does not")
 - **Date:** 2026-12-18
 - **Deciders:** Andy Freeman (owner)
