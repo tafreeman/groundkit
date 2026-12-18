@@ -64,7 +64,6 @@ import asyncio
 import hashlib
 import logging
 import tempfile
-import time
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -79,25 +78,16 @@ from groundkit.evals.corpus import (
     read_corpus_doc,
     resolve_gold_span,
 )
-from groundkit.evals.metrics import (
-    NDCG_K,
-    RECALL_K_VALUES,
-    ndcg_at_k,
-    recall_at_k,
-    reciprocal_rank,
-)
 from groundkit.evals.schema import (
     EvalReport,
     GoldSpanResult,
-    QueryMetrics,
     QueryResult,
-    RetrievedHit,
     RunConfig,
     RunMetadata,
     StageName,
     StageResult,
 )
-from groundkit.evals.scoring import _build_stage_result
+from groundkit.evals.scoring import _build_stage_result, _evaluate_judgment, _JudgmentGold
 from groundkit.evals.scoring import _percentile as _percentile
 from groundkit.evals.synthesis_eval import run_synthesis_eval
 from groundkit.identity import identity_of, validate_dense_pair
@@ -121,11 +111,6 @@ if TYPE_CHECKING:
     from groundkit.retrieval.search import SearchMode
 
 logger = logging.getLogger(__name__)
-
-#: Nanoseconds per millisecond, matching ``retrieval/search.py``'s own
-#: conversion so a rerank stage's latency is expressed in the same unit as
-#: the retrieval latency it is added to.
-_NS_PER_MS: float = 1_000_000.0
 
 #: Eval stage -> the :meth:`Retriever.search` mode that produces it, in the
 #: order stages are appended to a report. ``stages[0]`` must be ``"bm25"``
@@ -1169,18 +1154,6 @@ def write_report(report: EvalReport, output_path: Path) -> None:
         raise EvalError(f"Cannot write eval report to {str(output_path)!r}: {exc}") from exc
 
 
-class _JudgmentGold(NamedTuple):
-    """One judgment's ground truth, resolved once and reused by every stage.
-
-    Attributes:
-        chunk_ids: Every persisted chunk whose offsets overlap a gold span.
-        spans: The resolved gold spans, for the artifact.
-    """
-
-    chunk_ids: set[str]
-    spans: list[GoldSpanResult]
-
-
 def _build_gold(
     judgment: Judgment,
     resolved_gold_spans: list[tuple[GoldSpan, int, int]],
@@ -1240,180 +1213,6 @@ def _build_gold(
             if chunk_overlaps_span(chunk.start_offset, chunk.end_offset, (start, end)):
                 chunk_ids.add(chunk.chunk_id)
     return _JudgmentGold(chunk_ids=chunk_ids, spans=spans)
-
-
-async def _fetch_stage_results(
-    retriever: Retriever,
-    query: str,
-    *,
-    top_k: int,
-    mode: SearchMode,
-    reranker: RerankerProtocol | None,
-    rerank_candidates: int,
-) -> tuple[list[RetrievalResult], float]:
-    """Retrieve one query's candidates for a stage, reranking if configured.
-
-    The one place "what would this stage return for this query" is answered
-    — shared by :func:`_evaluate_judgment` (scoring a stage against the
-    golden corpus judgments) and :func:`run_eval`'s golden-corpus synthesis
-    pass (the ``chat`` argument), so the two cannot independently drift on
-    what a rerank stage's candidates actually are.
-
-    Args:
-        retriever: An open retriever snapshotting the freshly-ingested
-            corpus.
-        query: The query to retrieve for.
-        top_k: Results requested. With a ``reranker``, this is the count
-            reranking truncates back down to after reordering.
-        mode: The retrieval mode. For a rerank stage this is the *input*
-            stage's mode — a reranker consumes results rather than
-            producing them (ADR-0012 decision 2).
-        reranker: Reranker to apply, or ``None`` for a plain retrieval call.
-        rerank_candidates: Candidates fetched before reranking. Unused when
-            ``reranker`` is ``None``.
-
-    Returns:
-        The stage's results (reranked, when ``reranker`` is given) and the
-        latency, in milliseconds, retrieval (plus reranking, if applied)
-        took.
-
-    Raises:
-        RerankerNotConfiguredError: The reranker cannot load its model.
-        RetrievalError: The search or the reranker failed.
-    """
-    fetch_k = rerank_candidates if reranker is not None else top_k
-    response = await retriever.search(query, top_k=fetch_k, mode=mode)
-    latency_ms = float(response.metadata["latency_ms"])
-    results = list(response.results)
-
-    if reranker is not None:
-        # Timed here and ADDED to the retrieval latency, rather than
-        # replacing it or being dropped. The cross-encoder is by a wide
-        # margin the most expensive thing in this stage — it is the cost a
-        # reader is weighing the quality gain against — so a rerank stage
-        # reporting only its retrieval time would show the model as very
-        # nearly free, which is the opposite of true and is the number
-        # `latency_p50_delta_ms` would then publish.
-        rerank_started = time.perf_counter_ns()
-        results = await reranker.rerank(query, results, top_k=top_k)
-        latency_ms += (time.perf_counter_ns() - rerank_started) / _NS_PER_MS
-
-    return results, latency_ms
-
-
-async def _evaluate_judgment(
-    judgment: Judgment,
-    gold: _JudgmentGold,
-    *,
-    retriever: Retriever,
-    top_k: int,
-    mode: SearchMode,
-    document_id_to_relpath: dict[str, str],
-    reranker: RerankerProtocol | None = None,
-    rerank_candidates: int = MAX_TOP_K,
-) -> tuple[QueryResult, list[RetrievalResult]]:
-    """Score one judgment against a live retriever in one retrieval mode.
-
-    With a ``reranker``, this asks the retriever for ``rerank_candidates``
-    results rather than ``top_k`` and reranks them back down. The wider
-    fetch is the whole point: reranking truncates *after* reordering, so
-    handing the model exactly ``top_k`` candidates leaves it able only to
-    permute a fixed set, and every ``@k`` metric at the full cutoff is then
-    pinned to the input stage's by arithmetic (ADR-0012 decision 1a).
-
-    Args:
-        judgment: The judgment to score.
-        gold: The judgment's pre-resolved ground truth (:func:`_build_gold`).
-        retriever: An open retriever snapshotting the freshly-ingested
-            corpus.
-        top_k: Results requested for this query.
-        mode: The retrieval mode this stage measures. For a rerank stage
-            this is the *input* stage's mode.
-        document_id_to_relpath: ``document_id`` -> corpus-relative path, for
-            labeling retrieved hits.
-        reranker: Reranker to apply to this stage's candidates, or ``None``
-            for a plain retrieval stage.
-        rerank_candidates: Candidates fetched before reranking. Unused when
-            ``reranker`` is ``None``.
-
-    Returns:
-        This judgment's fully-scored
-        :class:`~groundkit.evals.schema.QueryResult`, and the raw
-        :class:`~groundkit.contracts.RetrievalResult` list it was scored
-        from. The raw list is returned rather than discarded so the synthesis
-        pass can reuse the retrieval this call already performed: it used to
-        re-fetch the winning stage for every judgment, doubling retrieval work
-        on the ``--judge`` path and, with a dense or hybrid stage, doubling
-        the embedding-provider calls too.
-
-    Raises:
-        EvalError: A retrieved hit's document has no corresponding entry
-            among the indexed corpus documents, so the result cannot be
-            labeled.
-        RerankerNotConfiguredError: The reranker cannot load its model.
-        RetrievalError: The reranker failed while scoring.
-    """
-    is_no_answer = judgment.category == "no_answer"
-    gold_ids = gold.chunk_ids
-    gold_results = gold.spans
-
-    results, latency_ms = await _fetch_stage_results(
-        retriever,
-        judgment.query,
-        top_k=top_k,
-        mode=mode,
-        reranker=reranker,
-        rerank_candidates=rerank_candidates,
-    )
-
-    ranked_ids = [result.chunk_id for result in results]
-
-    retrieved: list[RetrievedHit] = []
-    for rank, result in enumerate(results, start=1):
-        document = document_id_to_relpath.get(result.document_id)
-        if document is None:
-            raise EvalError(
-                f"judgment {judgment.query_id!r}: retrieved document_id "
-                f"{result.document_id!r} has no known corpus-relative path"
-            )
-        retrieved.append(
-            RetrievedHit(
-                rank=rank,
-                document=document,
-                start_offset=result.start_offset,
-                end_offset=result.end_offset,
-                score=result.score,
-                is_relevant=result.chunk_id in gold_ids,
-            )
-        )
-
-    metrics: QueryMetrics | None = None
-    total_relevant_chunks = 0
-    if not is_no_answer:
-        recalls = {k: recall_at_k(ranked_ids, gold_ids, k=k) for k in RECALL_K_VALUES}
-        metrics = QueryMetrics(
-            recall_at_1=recalls[1],
-            recall_at_5=recalls[5],
-            recall_at_10=recalls[10],
-            reciprocal_rank=reciprocal_rank(ranked_ids, gold_ids),
-            ndcg_at_10=ndcg_at_k(ranked_ids, gold_ids, k=NDCG_K),
-        )
-        total_relevant_chunks = len(gold_ids)
-
-    return (
-        QueryResult(
-            query_id=judgment.query_id,
-            query=judgment.query,
-            category=judgment.category,
-            is_no_answer=is_no_answer,
-            gold=gold_results,
-            total_relevant_chunks=total_relevant_chunks,
-            retrieved=retrieved,
-            metrics=metrics,
-            latency_ms=latency_ms,
-        ),
-        results,
-    )
 
 
 def _hash_corpus(corpus_root: Path) -> str:
