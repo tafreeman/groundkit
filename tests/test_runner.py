@@ -20,7 +20,7 @@ import pytest
 from groundkit.config import ChunkingConfig, RetrievalConfig
 from groundkit.contracts import Chunk, Document, RetrievalResult
 from groundkit.errors import ChatError, ConfigurationError, EvalError, GroundkitError
-from groundkit.evals import runner as runner_module
+from groundkit.evals import scoring as scoring_module
 from groundkit.evals.delta import derive_stage_deltas
 from groundkit.evals.runner import (
     EVAL_CHUNKING_CONFIG,
@@ -1217,7 +1217,7 @@ class TestSynthesisPass:
         could catch the regression.
         """
         queried: list[str] = []
-        real_fetch = runner_module._fetch_stage_results
+        real_fetch = scoring_module._fetch_stage_results
 
         async def counting_fetch(
             retriever: Any,
@@ -1227,7 +1227,7 @@ class TestSynthesisPass:
             queried.append(query)
             return await real_fetch(retriever, query, **kwargs)
 
-        monkeypatch.setattr(runner_module, "_fetch_stage_results", counting_fetch)
+        monkeypatch.setattr(scoring_module, "_fetch_stage_results", counting_fetch)
         chat: ChatProtocol = _RunnerScriptedChat(["the quokka answer is here [1]"])
 
         async def run() -> EvalReport:
