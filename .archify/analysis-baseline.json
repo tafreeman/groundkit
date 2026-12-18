@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "accepted": [
+    {
+      "id": "COMP-0d626610df95",
+      "code": "complexity/function",
+      "reason": "cli.py _cmd_eval: one branch per optional eval stage (dense, rerank, synthesis, judge); flag checks already live in _validate_eval_flags.",
+      "sha256": "249e9e9f1aaf4648ef7b4ebab059d3a9c6dbc5b4cee1b95bbe30722974b50715"
+    },
+    {
+      "id": "COMP-23fcb72dffb3",
+      "code": "complexity/function",
+      "reason": "run_synthesis_eval: straight-line counting; the branches are the judge fields that SynthesisReport requires to be all set or all None.",
+      "sha256": "60d5875bec843ddcb7582539fed85864f4a801a222a4c2b85140d5c9a7714f90"
+    },
+    {
+      "id": "COMP-2edf426c6b50",
+      "code": "complexity/function",
+      "reason": "evals/beir/scifact_doclevel.py main: nesting comes from try/finally around the query loop; closing the store before the tempdir is removed is required on Windows.",
+      "sha256": "777d4d1ba30d1255cceb64c6d644f200dd83a74ad17872609f25f7bbc03d32f2"
+    },
+    {
+      "id": "COMP-3bedfcdb7722",
+      "code": "complexity/function",
+      "reason": "classify_address: the check order is load-bearing (see its docstring); splitting would hide it. Probed 2026-12-18 with mapped, NAT64, 6to4 and CGNAT forms; no bypass.",
+      "sha256": "4fdbf13ba39637595c666fb18c72eb25a45c6d3a20dfb9456ad9491b8d6e3afc"
+    },
+    {
+      "id": "COMP-4d0077e46225",
+      "code": "complexity/function",
+      "reason": "span_attributes: one branch per ADR-0022 allowlisted attribute; the explicit list is the allowlist, and tests/test_telemetry.py holds every key.",
+      "sha256": "2709c88817aa5f334720d69ab397e75ba5b7e5f8b2a061c459b31c2921c19325"
+    },
+    {
+      "id": "COMP-7c32dcc2c09e",
+      "code": "complexity/function",
+      "reason": "evals/perf/bench_pipeline.py: repeats nest inside corpus sizes inside one tempdir; each level carries a measured reason (WAL checkpoint, warm-up).",
+      "sha256": "9326b4f14dda510cb226872086552bd465060b3b6475da4b6fb2e7909edff087"
+    },
+    {
+      "id": "COMP-afd5a3849ad0",
+      "code": "complexity/function",
+      "reason": "evals/baseline/run_generic.py main: standalone baseline script with no library caller; it needs a live embedder to run, so a split could not be checked end to end.",
+      "sha256": "1810ccc66d3c04b51c224704e309f7b232e3200a55b5ba1f252051541140be08"
+    },
+    {
+      "id": "COMP-d9f340fdc10d",
+      "code": "complexity/function",
+      "reason": "assert_search_uses_vector_index: one guard per verdict the docstring lists (no index, no ANN operator, unresolved index, wrong metric, stale); each raise is a different diagnosis.",
+      "sha256": "63b7297b2f54991b98ac6931cc3a0a98be7f9ce72c40ff70faf784b2388179c4"
+    },
+    {
+      "id": "COUP-1648ac895b18",
+      "code": "coupling/concentration",
+      "reason": "Intentional: the deterministic core sits under every surface (SPEC 2, ADR-0017); tests/test_layer_contract.py enforces the layers.",
+      "sha256": "bae9d07601a8dc9638abbb65ed95ebff99f0df915ad0b053273b0c5be34a3d9a"
+    },
+    {
+      "id": "COUP-187bc40b07ac",
+      "code": "coupling/internal-leak",
+      "reason": "Grouping: kernel is 13 files across 6 packages by design, so it has no single entry module.",
+      "sha256": "1209ff1745d393a852d77a8361f1a17e032b35109722a20657ef8278f7303b72"
+    },
+    {
+      "id": "COUP-20c9dd3c62e6",
+      "code": "coupling/concentration",
+      "reason": "Intentional: the shared kernel imports nothing above it (config rule kernel allow []), so every other layer depends on it.",
+      "sha256": "c8a25ea97ac204d2303f71042a176f7091d329ad015442a0ee73e155b80005f1"
+    },
+    {
+      "id": "COUP-680240e23799",
+      "code": "coupling/internal-leak",
+      "reason": "Grouping: only the cli composition root (cli.py, serve.py) imports service.",
+      "sha256": "89dfe680b309596a90ef4073132e5a366be404525c8b5b9b43b59dc5b0c45893"
+    },
+    {
+      "id": "COUP-6ee6ff550863",
+      "code": "coupling/internal-leak",
+      "reason": "Grouping: core spans six packages and its public entry is src/groundkit/__init__.py; protocol seams are held by assert_signature_parity, not import paths.",
+      "sha256": "a134180c041aa38c8002807853292d5418a202bef427b5780d56423dbed6051e"
+    },
+    {
+      "id": "COUP-e5f8bb5bda56",
+      "code": "coupling/internal-leak",
+      "reason": "Grouping: answer-evals spans answer.py, src/groundkit/evals, evals/ and scripts/, so it has no single entry module; only cli imports it.",
+      "sha256": "0dba0cd5efbcc1323491977245c07482c12ecb61bc79e2aee22bccc604a29454"
+    },
+    {
+      "id": "COUP-f240d2bd0eb4",
+      "code": "coupling/internal-leak",
+      "reason": "Grouping: providers/__init__.py sits in kernel so core can import the Protocol ports; that leaves the providers group no entry file by construction.",
+      "sha256": "857c71c6c0c44bf83edd82dc61e1d7c719d85d991d3f130c80bd62c8cb5eee7f"
+    }
+  ]
+}
