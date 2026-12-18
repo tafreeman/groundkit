@@ -61,8 +61,8 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from groundkit import __version__, snapshots
+from groundkit._cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
 from groundkit.answer import AnswerPipeline, AnswerReport
-from groundkit.cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
 from groundkit.config import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_CHAT_TIMEOUT_SECONDS,
