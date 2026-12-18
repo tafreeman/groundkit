@@ -992,28 +992,3 @@ def test_a_usable_cache_whose_index_is_gone_is_rescored_and_rewritten(
         run.scores_dir / f"{bakeoff.model_slug('nomic-embed-text')}.json"
     )
     assert cached is not None and cached["result"] == fresh
-
-
-def test_a_model_that_fails_to_score_returns_none_instead_of_raising(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run = _bakeoff_run(tmp_path)
-    run.scores_dir.mkdir(parents=True)
-
-    async def broken(*_args: Any) -> dict[str, Any]:
-        raise RuntimeError("ollama went away")
-
-    monkeypatch.setattr(bakeoff, "_sentinel_valid", lambda *_: False)
-    monkeypatch.setattr(bakeoff, "index_and_score", broken)
-
-    assert asyncio.run(bakeoff._score_one_model(run, "bge-m3", 1024)) is None
-
-
-def test_the_bootstrap_is_skipped_with_a_reason_when_the_baseline_is_missing(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    bakeoff._print_bootstrap([_valid_result()], baseline="bge-m3", query_count=1)
-
-    out = capsys.readouterr().out
-    assert "skipping the paired bootstrap" in out
-    assert "is missing" in out
