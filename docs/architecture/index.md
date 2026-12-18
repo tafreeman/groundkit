@@ -32,6 +32,9 @@ Packages sit in six layers (kernel, core, providers, answer-evals, service, cli)
 dependencies point downward only: `tests/test_layer_contract.py` fails when any import,
 including one under `TYPE_CHECKING`, reaches a layer its rule does not allow, reading the
 layer map from `.archify/analysis.config.json`, the same file Archify analyzes with.
+Findings the project has decided to leave as they are sit in
+`.archify/analysis-baseline.json`, each with its reason; pass that file to Archify with
+`--baseline`.
 
 Every component boundary is a `typing.Protocol` seam with a conformance test.
 The predecessor project allowed its implementations to drift from their interfaces
