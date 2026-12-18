@@ -12,10 +12,16 @@ from typing import Any, ClassVar
 import pytest
 
 from groundkit import snapshots
-from groundkit.cli import _build_parser, _is_url_source, _print_eval_summary, main
+from groundkit.cli import (
+    _build_parser,
+    _is_url_source,
+    _print_eval_summary,
+    _validate_eval_flags,
+    main,
+)
 from groundkit.config import ChatConfig, EmbeddingConfig
 from groundkit.contracts import Document
-from groundkit.errors import ChatError, StorageError
+from groundkit.errors import ChatError, ConfigurationError, EvalError, GroundkitError, StorageError
 from groundkit.evals.schema import (
     EvalReport,
     MetricSet,
@@ -1944,3 +1950,71 @@ def test_ingest_reports_a_pruned_document(
         "ingested: 1 files seen, 0 indexed, 0 unchanged, 0 chunks written, "
         "1 removed (source now empty or gone)\n"
     )
+
+
+_EVAL_FLAG_REJECTIONS: list[tuple[list[str], type[GroundkitError], str]] = [
+    (
+        ["--top-k", "9"],
+        EvalError,
+        "--top-k must be at least 10 (recall@10 cannot be computed "
+        "from fewer than 10 retrieved results), got 9",
+    ),
+    (
+        ["--top-k", str(MAX_TOP_K + 1)],
+        EvalError,
+        f"--top-k must be at most {MAX_TOP_K} (the retrieval cap enforced by "
+        f"Retriever.search), got {MAX_TOP_K + 1}",
+    ),
+    (
+        ["--embed-model", "m"],
+        ConfigurationError,
+        "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
+        "--dense; without --dense the eval runs the BM25 baseline stage only",
+    ),
+    (
+        ["--rerank-model", "m"],
+        ConfigurationError,
+        "--rerank-model requires --rerank; without --rerank there is no rerank "
+        "stage for it to configure",
+    ),
+    (
+        ["--chat-model", "m"],
+        ConfigurationError,
+        "--chat-provider/--chat-model/--chat-base-url/--chat-api-key-env require "
+        "--synthesis; without --synthesis the eval never touches a chat provider",
+    ),
+    (
+        ["--judge"],
+        ConfigurationError,
+        "--judge requires --synthesis; without --synthesis there is no "
+        "synthesized answer for the judge to evaluate",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("argv", "error_type", "message"),
+    _EVAL_FLAG_REJECTIONS,
+    ids=["top-k-low", "top-k-high", "embed", "rerank-model", "chat", "judge"],
+)
+def test_validate_eval_flags_rejects_with_exact_message(
+    argv: list[str], error_type: type[GroundkitError], message: str
+) -> None:
+    args = _build_parser().parse_args(["eval", *argv])
+    with pytest.raises(error_type) as excinfo:
+        _validate_eval_flags(args)
+    assert type(excinfo.value) is error_type
+    assert str(excinfo.value) == message
+
+
+def test_validate_eval_flags_checks_top_k_before_the_flag_pairings() -> None:
+    args = _build_parser().parse_args(["eval", "--top-k", "9", "--judge", "--embed-model", "m"])
+    with pytest.raises(EvalError):
+        _validate_eval_flags(args)
+
+
+def test_validate_eval_flags_accepts_consistent_flags() -> None:
+    args = _build_parser().parse_args(
+        ["eval", "--dense", "--embed-model", "m", "--synthesis", "--judge", "--chat-model", "c"]
+    )
+    _validate_eval_flags(args)
