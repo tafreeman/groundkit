@@ -583,6 +583,21 @@ class TestBuildChat:
         assert chat.model_name == "custom-model"
         assert chat._base_url == "http://172.17.0.5:11434"
 
+    def test_ollama_honors_an_explicit_redaction_config(self) -> None:
+        """ADR-0017 decision 4: local Ollama is bare by default, with redaction
+        available opt-in. Passing a config is that opt-in."""
+        custom = RedactionConfig(patterns=(DEFAULT_PATTERNS[0],))
+
+        chat = build_chat(ChatConfig(provider="ollama"), redaction=custom)
+
+        assert isinstance(chat, RedactingChat)
+        assert isinstance(chat._inner, OllamaChat)
+        assert chat._redaction is custom
+
+    def test_ollama_opt_in_with_empty_pattern_tuple_raises_configuration_error(self) -> None:
+        with pytest.raises(ConfigurationError, match="redaction"):
+            build_chat(ChatConfig(provider="ollama"), redaction=RedactionConfig(patterns=()))
+
     def test_openai_compatible_is_wrapped_in_redacting_chat(self) -> None:
         config = ChatConfig(provider="openai_compatible", base_url="https://api.example.com")
         chat = build_chat(config)
