@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from groundkit import cli
+from groundkit import cli, serve
 from groundkit.contracts import RetrievalResult
 from groundkit.errors import ConfigurationError, RerankerNotConfiguredError
 from groundkit.providers import embeddings as embeddings_module
@@ -511,7 +511,7 @@ def test_mcp_mount_wraps_the_session_manager_rather_than_passing_it_as_an_app(
     captured = _patch_serve_http(monkeypatch)
     assert cli.main(_argv("serve", index_dir, base_dir)) == 0
 
-    mount = cli._build_mcp_mount(captured[0].ctx)
+    mount = serve._build_mcp_mount(captured[0].ctx)
 
     assert mount.path == mcp_server.MCP_HTTP_PATH
     assert inspect.iscoroutinefunction(mount.app)
@@ -649,13 +649,13 @@ def test_dense_serve_builds_a_per_collection_vector_store_factory(
             opened.append(path)
             return object()
 
-    monkeypatch.setattr(cli, "LanceDBVectorStore", _FakeLanceDB)
+    monkeypatch.setattr(serve, "LanceDBVectorStore", _FakeLanceDB)
     _patch_serve_http(monkeypatch)
 
     args = cli._build_parser().parse_args(
         _argv("serve", index_dir, base_dir, "--dense", "--embed-provider", "inmemory")
     )
-    ctx, _embedder = cli._build_service_context(args)
+    ctx, _embedder = serve._build_service_context(args)
 
     async def open_both() -> None:
         # Wrapped rather than calling `asyncio.run(factory(...))` directly: the
@@ -710,7 +710,7 @@ def _patch_embedder_capture(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         built.append(embedder)
         return embedder
 
-    monkeypatch.setattr(cli, "build_embedder", recording_build_embedder)
+    monkeypatch.setattr(serve, "build_embedder", recording_build_embedder)
     return built
 
 
