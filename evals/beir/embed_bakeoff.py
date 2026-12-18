@@ -49,6 +49,7 @@ import shutil
 import sys
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -881,6 +882,139 @@ def _force_utf8_stdout() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
+@dataclass(frozen=True)
+class _BakeoffRun:
+    """What every model in one run shares: the inputs, the output root and the experiment."""
+
+    corpus: Path
+    work: Path
+    scores_dir: Path
+    experiment: dict
+    judgments: list[Judgment]
+    gold: dict[str, set[str]]
+
+
+async def _score_one_model(run: _BakeoffRun, model: str, dims: int) -> dict | None:
+    """Index and score a single model, caching the result. Never raises."""
+    cached = run.scores_dir / f"{model_slug(model)}.json"
+    # The exact model name, not just its dimensions and not just the slug
+    # the filename is derived from. `model_slug` now makes a collision
+    # unrepresentable, but recording the name is what lets an entry
+    # written by an *older* build of this script -- when the slug was
+    # lossy -- be recognised as belonging to a different embedder rather
+    # than accepted on a dimension match.
+    identity = {**run.experiment, "model": model, "dims": dims}
+    # A cached score is only trustworthy while the index it was produced
+    # from is still there and still valid. The module docstring tells
+    # operators that deleting a model's index directory forces a re-embed --
+    # and it did not: this shortcut returned the cached scores without ever
+    # looking at the index, so an index deleted *because it was suspect*
+    # left its scores publishable and the rebuild never happened. Requiring
+    # the sentinel makes the documented remedy true.
+    index_ready = _sentinel_valid(
+        run.work / "index" / model_slug(model),
+        _sentinel_inputs(run.corpus.resolve(), model, dims),
+    )
+    payload = read_cache_file(cached)
+    # `read_cache_file` guarantees the *outer* object is a mapping and
+    # nothing more. An entry whose identity matches but whose `result` is
+    # missing or is not a mapping would raise KeyError or TypeError right
+    # here -- outside `one_model`'s handler, so through `asyncio.gather`
+    # and into every other model in the wave. Both halves are checked
+    # together, so "usable cache" is one condition rather than an
+    # assumption resting on a partial one.
+    cached_result = payload.get("result") if payload is not None else None
+    if (
+        payload is not None
+        and payload.get("experiment") == identity
+        and usable_result(cached_result, set(run.gold), model=model, dimensions=dims)
+    ):
+        if index_ready:
+            print(f"{model:26s} cached", flush=True)
+            return dict(cached_result)
+        print(f"{model:26s} scores cached but index missing or stale, rebuilding", flush=True)
+    elif cached.exists():
+        # A file that is present but unusable -- damaged, or written under
+        # different inputs -- is worth announcing. An absent one is the
+        # ordinary first run and says nothing.
+        print(f"{model:26s} cache unusable or stale, rescoring", flush=True)
+    started = time.perf_counter()
+    try:
+        result = await index_and_score(model, dims, run.corpus, run.work, run.judgments, run.gold)
+    except Exception as exc:  # one bad model must not lose the whole run
+        print(f"{model:26s} FAILED: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+        return None
+    # Written atomically and stamped with the inputs it was produced
+    # from, so a later run can tell whether it still applies. A failure
+    # here costs a rescore next run; it must not cost this run's siblings.
+    if not write_cache_file(cached, {"experiment": identity, "result": result}):
+        print(f"{model:26s} scored, but its cache could not be written", flush=True)
+    print(f"{model:26s} done in {(time.perf_counter() - started) / 60:.1f} min", flush=True)
+    return result
+
+
+def _print_leaderboard(results: list[dict]) -> None:
+    """Print one row per scored model, best nDCG@10 first."""
+    print(
+        f"\n{'model':26s} {'dims':>5s} | {'nDCG@10':>8s} {'MRR':>6s} {'R@10':>6s} {'R@1':>6s} "
+        f"| {'embed':>7s} {'q p50':>7s} {'vectors':>8s}"
+    )
+    print("-" * 96)
+    for r in sorted(
+        results, key=lambda x: -np.mean([v["ndcg_at_10"] for v in x["per_query"].values()])
+    ):
+        pq = r["per_query"]
+        cells = [np.mean([v[m] for v in pq.values()]) for m in METRICS]
+        # `embed_minutes` is None when this run reused an index whose sentinel
+        # predates the recorded build timing. Printed as `--`, which a reader
+        # will not mistake for a measurement, and which also keeps the format
+        # spec from raising on None.
+        embed_cell = "    -- " if r["embed_minutes"] is None else f"{r['embed_minutes']:5.1f}m "
+        print(
+            f"{r['model']:26s} {r['dimensions']:5d} | {cells[0]:8.4f} {cells[1]:6.3f} "
+            f"{cells[3]:6.3f} {cells[2]:6.3f} | {embed_cell}"
+            f"{r['query_p50_ms']:6.0f}ms {r['vector_store_mb']:7.0f}MB"
+        )
+
+
+def _write_summary(work: Path, results: list[dict]) -> Path:
+    """Write every result without its per-query scores, and return the path."""
+    # Written before the bootstrap gate below, not after it. A run that loses
+    # the baseline or produces fewer than two results used to return early,
+    # leaving a summary from some previous run in place -- which a reader, or
+    # a later script, would take for this run's output while the console said
+    # models had failed. It is rewritten unconditionally, so it always
+    # describes the run that last finished, even when that run describes very
+    # little.
+    summary = work / "summary.json"
+    summary.write_text(
+        json.dumps([{k: v for k, v in r.items() if k != "per_query"} for r in results], indent=2),
+        encoding="utf-8",
+    )
+    return summary
+
+
+def _print_bootstrap(results: list[dict], *, baseline: str, query_count: int) -> None:
+    """Print each model's paired bootstrap against the baseline, or why it was skipped."""
+    base = next((r for r in results if r["model"] == baseline), None)
+    if base is None or len(results) < 2:
+        print(
+            f"\nskipping the paired bootstrap: baseline {baseline!r} "
+            f"{'is missing' if base is None else 'is present'}, "
+            f"{len(results)} model(s) scored, 2 needed."
+        )
+    else:
+        print(f"\npaired bootstrap vs {baseline}, n={query_count}, 10,000 resamples, nDCG@10")
+        for r in results:
+            if r["model"] == baseline:
+                continue
+            mean, lo, hi, p = bootstrap(
+                r["per_query"], base["per_query"], "ndcg_at_10", contrast_rng(r["model"])
+            )
+            verdict = "SIGNIFICANT" if (lo > 0 or hi < 0) else "not significant"
+            print(f"  {r['model']:26s} {mean:+.4f}  [{lo:+.4f}, {hi:+.4f}]  p={p:.4f}  {verdict}")
+
+
 async def main() -> None:
     _force_utf8_stdout()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -917,64 +1051,14 @@ async def main() -> None:
         "candidates": CANDIDATES,
     }
 
-    async def one_model(model: str, dims: int) -> dict | None:
-        """Index and score a single model, caching the result. Never raises."""
-        cached = scores_dir / f"{model_slug(model)}.json"
-        # The exact model name, not just its dimensions and not just the slug
-        # the filename is derived from. `model_slug` now makes a collision
-        # unrepresentable, but recording the name is what lets an entry
-        # written by an *older* build of this script -- when the slug was
-        # lossy -- be recognised as belonging to a different embedder rather
-        # than accepted on a dimension match.
-        identity = {**experiment, "model": model, "dims": dims}
-        # A cached score is only trustworthy while the index it was produced
-        # from is still there and still valid. The module docstring tells
-        # operators that deleting a model's index directory forces a re-embed --
-        # and it did not: this shortcut returned the cached scores without ever
-        # looking at the index, so an index deleted *because it was suspect*
-        # left its scores publishable and the rebuild never happened. Requiring
-        # the sentinel makes the documented remedy true.
-        index_ready = _sentinel_valid(
-            args.work / "index" / model_slug(model),
-            _sentinel_inputs(corpus.resolve(), model, dims),
-        )
-        payload = read_cache_file(cached)
-        # `read_cache_file` guarantees the *outer* object is a mapping and
-        # nothing more. An entry whose identity matches but whose `result` is
-        # missing or is not a mapping would raise KeyError or TypeError right
-        # here -- outside `one_model`'s handler, so through `asyncio.gather`
-        # and into every other model in the wave. Both halves are checked
-        # together, so "usable cache" is one condition rather than an
-        # assumption resting on a partial one.
-        cached_result = payload.get("result") if payload is not None else None
-        if (
-            payload is not None
-            and payload.get("experiment") == identity
-            and usable_result(cached_result, set(gold), model=model, dimensions=dims)
-        ):
-            if index_ready:
-                print(f"{model:26s} cached", flush=True)
-                return dict(cached_result)
-            print(f"{model:26s} scores cached but index missing or stale, rebuilding", flush=True)
-        elif cached.exists():
-            # A file that is present but unusable -- damaged, or written under
-            # different inputs -- is worth announcing. An absent one is the
-            # ordinary first run and says nothing.
-            print(f"{model:26s} cache unusable or stale, rescoring", flush=True)
-        started = time.perf_counter()
-        try:
-            result = await index_and_score(model, dims, corpus, args.work, judgments, gold)
-        except Exception as exc:  # one bad model must not lose the whole run
-            print(f"{model:26s} FAILED: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
-            return None
-        # Written atomically and stamped with the inputs it was produced
-        # from, so a later run can tell whether it still applies. A failure
-        # here costs a rescore next run; it must not cost this run's siblings.
-        if not write_cache_file(cached, {"experiment": identity, "result": result}):
-            print(f"{model:26s} scored, but its cache could not be written", flush=True)
-        print(f"{model:26s} done in {(time.perf_counter() - started) / 60:.1f} min", flush=True)
-        return result
-
+    run = _BakeoffRun(
+        corpus=corpus,
+        work=args.work,
+        scores_dir=scores_dir,
+        experiment=experiment,
+        judgments=judgments,
+        gold=gold,
+    )
     results: list[dict] = []
     for wave_number, wave in enumerate(WAVES, start=1):
         names = ", ".join(model for model, _ in wave)
@@ -982,63 +1066,14 @@ async def main() -> None:
         # ``gather`` is what makes a wave concurrent. Each model owns a separate
         # SQLite store and LanceDB directory, so the only shared resource is the
         # Ollama server itself — which is the thing being deliberately saturated.
-        wave_results = await asyncio.gather(*(one_model(model, dims) for model, dims in wave))
+        wave_results = await asyncio.gather(
+            *(_score_one_model(run, model, dims) for model, dims in wave)
+        )
         results.extend(r for r in wave_results if r is not None)
 
-    print(
-        f"\n{'model':26s} {'dims':>5s} | {'nDCG@10':>8s} {'MRR':>6s} {'R@10':>6s} {'R@1':>6s} "
-        f"| {'embed':>7s} {'q p50':>7s} {'vectors':>8s}"
-    )
-    print("-" * 96)
-    for r in sorted(
-        results, key=lambda x: -np.mean([v["ndcg_at_10"] for v in x["per_query"].values()])
-    ):
-        pq = r["per_query"]
-        cells = [np.mean([v[m] for v in pq.values()]) for m in METRICS]
-        # `embed_minutes` is None when this run reused an index whose sentinel
-        # predates the recorded build timing. Printed as `--`, which a reader
-        # will not mistake for a measurement, and which also keeps the format
-        # spec from raising on None.
-        embed_cell = "    -- " if r["embed_minutes"] is None else f"{r['embed_minutes']:5.1f}m "
-        print(
-            f"{r['model']:26s} {r['dimensions']:5d} | {cells[0]:8.4f} {cells[1]:6.3f} "
-            f"{cells[3]:6.3f} {cells[2]:6.3f} | {embed_cell}"
-            f"{r['query_p50_ms']:6.0f}ms {r['vector_store_mb']:7.0f}MB"
-        )
-
-    # Written before the bootstrap gate below, not after it. A run that loses
-    # the baseline or produces fewer than two results used to return early,
-    # leaving a summary from some previous run in place -- which a reader, or
-    # a later script, would take for this run's output while the console said
-    # models had failed. It is rewritten unconditionally, so it always
-    # describes the run that last finished, even when that run describes very
-    # little.
-    summary = args.work / "summary.json"
-    summary.write_text(
-        json.dumps([{k: v for k, v in r.items() if k != "per_query"} for r in results], indent=2),
-        encoding="utf-8",
-    )
-
-    base = next((r for r in results if r["model"] == args.baseline), None)
-    if base is None or len(results) < 2:
-        print(
-            f"\nskipping the paired bootstrap: baseline {args.baseline!r} "
-            f"{'is missing' if base is None else 'is present'}, "
-            f"{len(results)} model(s) scored, 2 needed."
-        )
-    else:
-        print(
-            f"\npaired bootstrap vs {args.baseline}, n={len(judgments)}, 10,000 resamples, nDCG@10"
-        )
-        for r in results:
-            if r["model"] == args.baseline:
-                continue
-            mean, lo, hi, p = bootstrap(
-                r["per_query"], base["per_query"], "ndcg_at_10", contrast_rng(r["model"])
-            )
-            verdict = "SIGNIFICANT" if (lo > 0 or hi < 0) else "not significant"
-            print(f"  {r['model']:26s} {mean:+.4f}  [{lo:+.4f}, {hi:+.4f}]  p={p:.4f}  {verdict}")
-
+    _print_leaderboard(results)
+    summary = _write_summary(args.work, results)
+    _print_bootstrap(results, baseline=args.baseline, query_count=len(judgments))
     print(f"\nper-model scores: {scores_dir}\nsummary: {summary}")
 
 

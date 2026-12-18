@@ -924,3 +924,71 @@ def test_a_populated_corpus_reports_its_document_count() -> None:
         (corpus / "doc-2.txt").write_text("two", encoding="utf-8")
 
         assert bakeoff.require_a_usable_corpus(corpus) == 2
+
+
+# One model's run is a cache decision followed, when needed, by a rescore.
+# These pin that decision now that it is a module-level step rather than a
+# closure inside main(): a usable cache is reused only while its index still
+# stands, and one model's failure returns None instead of raising.
+
+
+def _bakeoff_run(work: Path) -> Any:
+    return bakeoff._BakeoffRun(
+        corpus=work / "corpus",
+        work=work,
+        scores_dir=work / "scores",
+        experiment={"scoring_version": "test"},
+        judgments=[],
+        gold={"q-1": {"doc-1.txt"}},
+    )
+
+
+def _seed_cache(run: Any, result: dict[str, Any]) -> None:
+    run.scores_dir.mkdir(parents=True, exist_ok=True)
+    identity = {**run.experiment, "model": result["model"], "dims": result["dimensions"]}
+    payload = {"experiment": identity, "result": result}
+    cache_file = run.scores_dir / f"{bakeoff.model_slug(result['model'])}.json"
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _forbid_rescore(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("a usable cache with a valid index must not be rescored")
+
+
+def test_a_usable_cache_with_a_valid_index_is_returned_without_rescoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _bakeoff_run(tmp_path)
+    _seed_cache(run, _valid_result())
+    monkeypatch.setattr(bakeoff, "_sentinel_valid", lambda *_: True)
+    monkeypatch.setattr(bakeoff, "index_and_score", _forbid_rescore)
+
+    result = asyncio.run(bakeoff._score_one_model(run, "nomic-embed-text", 768))
+
+    assert result == _valid_result()
+
+
+def test_a_usable_cache_whose_index_is_gone_is_rescored_and_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _bakeoff_run(tmp_path)
+    stale = _valid_result()
+    _seed_cache(run, stale)
+    fresh = {**_valid_result(), "chunks": 101}
+    calls: list[str] = []
+
+    async def rescore(model: str, *_args: Any) -> dict[str, Any]:
+        calls.append(model)
+        return fresh
+
+    monkeypatch.setattr(bakeoff, "_sentinel_valid", lambda *_: False)
+    monkeypatch.setattr(bakeoff, "index_and_score", rescore)
+
+    result = asyncio.run(bakeoff._score_one_model(run, "nomic-embed-text", 768))
+
+    assert result == fresh
+    assert calls == ["nomic-embed-text"]
+    cached = bakeoff.read_cache_file(
+        run.scores_dir / f"{bakeoff.model_slug('nomic-embed-text')}.json"
+    )
+    assert cached is not None and cached["result"] == fresh
