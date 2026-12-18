@@ -8,31 +8,16 @@ attribute access (PEP 562), so a core module importing
 ``groundkit.providers.protocols`` no longer executes the embedding and chat
 client modules as a side effect of the package ``__init__``. Every previously
 exported name still resolves: ``from groundkit.providers import OllamaChat``
-works exactly as before, and type checkers see the real classes through the
-``TYPE_CHECKING`` block below.
+works exactly as before. Type checkers read the concrete names from the
+sibling ``__init__.pyi`` stub, which keeps them out of this module's imports.
 """
 
 from __future__ import annotations
 
 import importlib
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
-
-if TYPE_CHECKING:
-    from groundkit.providers.embeddings import (
-        InMemoryEmbedder,
-        OllamaEmbedder,
-        OpenAICompatibleEmbedder,
-        build_embedder,
-    )
-    from groundkit.providers.llm import (
-        OllamaChat,
-        OpenAICompatChat,
-        RedactingChat,
-        ScriptedChatProvider,
-        build_chat,
-    )
 
 #: Lazily resolved public name -> the submodule that defines it.
 _LAZY: Final[dict[str, str]] = {

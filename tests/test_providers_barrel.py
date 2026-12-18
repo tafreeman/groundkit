@@ -59,7 +59,7 @@ def test_all_and_dir_list_every_previous_name() -> None:
 
 def test_unknown_attribute_raises_attribute_error() -> None:
     with pytest.raises(AttributeError):
-        providers.NoSuchProvider  # noqa: B018
+        providers.NoSuchProvider  # type: ignore[attr-defined]  # noqa: B018
 
 
 def test_importing_ports_does_not_load_concrete_clients() -> None:
