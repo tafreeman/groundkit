@@ -25,6 +25,22 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validat
 #: Producers must normalize scores to be >= 0 (see RetrievalResult.score).
 HIGH_CONFIDENCE_SCORE: float = 0.7
 
+#: Upper bound on a caller-supplied query, in characters. Unlike
+#: :data:`MAX_TOP_K` this has no ARP ancestor: the CLI is bounded by whatever a
+#: shell will pass, so nothing needed it until Phase 4 put a network surface in
+#: front of retrieval (ADR-0014). It lives in the contracts module so retrieval
+#: and providers can both import it without depending on each other: a
+#: threshold belongs in one named place rather than inline at each boundary
+#: that enforces it (SPEC.md §5.2), and the service is not the only caller
+#: that needs it. ``groundkit.retrieval.search`` re-exports it.
+#:
+#: Not enforced by :meth:`Retriever.search` itself: the retriever's contract is
+#: that an empty query is a :class:`~groundkit.errors.RetrievalError`, and
+#: widening it to police length would change an existing typed behaviour that
+#: ADR-0014's error mapping depends on. Callers at a trust boundary bound the
+#: input before it reaches retrieval.
+MAX_QUERY_LEN: int = 4096
+
 
 def _isolated_json_safe_metadata(value: dict[str, Any]) -> dict[str, Any]:
     """Deep-copy ``metadata`` and reject anything that would not survive ``json.dumps``.

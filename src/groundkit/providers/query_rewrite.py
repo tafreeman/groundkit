@@ -29,9 +29,9 @@ from __future__ import annotations
 
 from typing import Final
 
+from groundkit.contracts import MAX_QUERY_LEN
 from groundkit.errors import QueryRewriteError
 from groundkit.providers.protocols import ChatProtocol
-from groundkit.retrieval.search import MAX_QUERY_LEN
 
 #: Default prompt template sent verbatim as the ``prompt`` argument to
 #: ``ChatProtocol.complete`` (never split into a separate ``system``
@@ -169,7 +169,7 @@ class QueryRewriter:
                 empty or whitespace-only, if the completion spans more
                 than one non-blank line (:func:`_reduce_completion`), or if
                 the reduced rewrite exceeds
-                :data:`~groundkit.retrieval.search.MAX_QUERY_LEN` — that
+                :data:`~groundkit.contracts.MAX_QUERY_LEN` — that
                 constant's own contract is that callers at a trust boundary
                 bound the input before it reaches retrieval, and a model
                 completion is exactly such an input; ``Retriever.search``
