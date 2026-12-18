@@ -679,10 +679,13 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
     docstring for why :class:`ScriptedChatProvider` is never reachable
     through this factory).
 
-    ``"ollama"`` returns a bare, unwrapped :class:`OllamaChat`: local mode
-    sends nothing anywhere (SPEC.md §7 / ADR-0017 decision 4), so there is
-    nothing a redaction pass would protect and wrapping it would only add a
-    ``Redactor`` pass to every call for no benefit.
+    ``"ollama"`` returns a bare, unwrapped :class:`OllamaChat` by default:
+    local mode sends nothing anywhere (SPEC.md §7 / ADR-0017 decision 4), so
+    there is nothing a redaction pass would protect and wrapping it would only
+    add a ``Redactor`` pass to every call for no benefit. ADR-0017 also makes
+    redaction available opt-in for Ollama, so a caller that passes
+    *redaction* gets the same :class:`RedactingChat` wrapper the cloud path
+    always gets.
 
     ``"openai_compatible"`` always returns an :class:`OpenAICompatChat`
     wrapped in :class:`RedactingChat` — **never bare**. There is no
@@ -693,21 +696,23 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
 
     Args:
         config: Chat configuration.
-        redaction: Patterns to apply on the ``openai_compatible`` path.
-            Defaults to a fresh
+        redaction: Patterns to apply. On the ``openai_compatible`` path it
+            defaults to a fresh
             :class:`~groundkit.providers.redaction.RedactionConfig` over
             :data:`~groundkit.providers.redaction.DEFAULT_PATTERNS` when
-            omitted. Ignored entirely for ``"ollama"``.
+            omitted. For ``"ollama"`` it is the opt-in: omitted means bare,
+            given means wrapped.
 
     Returns:
         The provider matching ``config.provider`` — wrapped in
-        :class:`RedactingChat` for ``"openai_compatible"``, bare for
-        ``"ollama"``.
+        :class:`RedactingChat` for ``"openai_compatible"``, and for
+        ``"ollama"`` only when *redaction* is given.
 
     Raises:
-        ConfigurationError: ``config.provider == "openai_compatible"`` and
-            the effective redaction config (*redaction*, or the default
-            when omitted) carries an explicitly empty ``patterns`` tuple.
+        ConfigurationError: The effective redaction config carries an
+            explicitly empty ``patterns`` tuple, either on the
+            ``openai_compatible`` path (*redaction*, or the default when
+            omitted) or as an Ollama opt-in.
             There is no redaction opt-out for cloud egress (ADR-0017
             decision 4): a cloud provider wrapped in a ``RedactingChat``
             with nothing configured to redact is the unredacted path
@@ -716,11 +721,19 @@ def build_chat(config: ChatConfig, *, redaction: RedactionConfig | None = None) 
             silently constructed.
     """
     if config.provider == "ollama":
-        return OllamaChat(
+        local = OllamaChat(
             base_url=config.base_url,
             model_name=config.model_name,
             timeout=config.timeout_seconds,
         )
+        if redaction is None:
+            return local
+        if not redaction.patterns:
+            raise ConfigurationError(
+                "chat provider 'ollama' was given a redaction config with no patterns; "
+                "omit it for the bare local provider, or configure at least one pattern"
+            )
+        return RedactingChat(local, redaction)
     if config.provider == "openai_compatible":
         effective_redaction = redaction if redaction is not None else RedactionConfig()
         if not effective_redaction.patterns:

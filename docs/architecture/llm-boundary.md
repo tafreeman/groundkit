@@ -114,8 +114,9 @@ row 1. It does not leave the machine, so a redaction pass would add cost for no 
 
 !!! note "Redaction follows the provider name, not the address"
 
-    `build_chat` wraps only `openai_compatible` in `RedactingChat`. An `ollama` chat config
-    is never redacted, whatever its `base_url` says, and Ollama endpoints may resolve to a
+    `build_chat` always wraps `openai_compatible` in `RedactingChat`, and wraps `ollama`
+    only when the caller passes a `redaction` config. The CLI passes none, so an `ollama`
+    chat config is not redacted, whatever its `base_url` says, and Ollama endpoints may resolve to a
     private address (the class-scoped exception, ADR-0014 decision 10). Point
     `ChatConfig.base_url` at a remote Ollama host and every rewrite, synthesis and judge
     prompt reaches that host verbatim, while your config still reads
