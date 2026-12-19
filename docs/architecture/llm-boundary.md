@@ -112,15 +112,13 @@ egress point, the inventory above lists providers rather than features.
 row 1. It does not leave the machine, so a redaction pass would add cost for no benefit
 (ADR-0017).
 
-!!! note "Redaction follows the provider name, not the address"
+!!! note "Off loopback, Ollama is redacted"
 
-    `build_chat` always wraps `openai_compatible` in `RedactingChat`, and wraps `ollama`
-    only when the caller passes a `redaction` config. The CLI passes none, so an `ollama`
-    chat config is not redacted, whatever its `base_url` says, and Ollama endpoints may resolve to a
-    private address (the class-scoped exception, ADR-0014 decision 10). Point
-    `ChatConfig.base_url` at a remote Ollama host and every rewrite, synthesis and judge
-    prompt reaches that host verbatim, while your config still reads
-    `provider = "ollama"`. As with embeddings, the URL is the boundary.
+    `build_chat` returns a bare `OllamaChat` only when `base_url` is `localhost` or a
+    loopback IP literal. Any other host, including a private address or a host name that
+    resolves to loopback, gets `RedactingChat` with the default patterns (ADR-0028). A
+    caller that passes a `redaction` config gets the wrapper with that config on either
+    address.
 
 **Cloud (`OpenAICompatChat`):** `build_chat` always wraps it in `RedactingChat`. There is
 no bare-cloud-chat path and no opt-out flag, and a cloud chat config with an explicitly

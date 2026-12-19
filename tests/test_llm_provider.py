@@ -575,13 +575,40 @@ class TestBuildChat:
 
     def test_ollama_config_fields_are_threaded_through(self) -> None:
         config = ChatConfig(
-            provider="ollama", model_name="custom-model", base_url="http://172.17.0.5:11434"
+            provider="ollama", model_name="custom-model", base_url="http://127.0.0.1:11434"
         )
         chat = build_chat(config)
 
         assert isinstance(chat, OllamaChat)
         assert chat.model_name == "custom-model"
-        assert chat._base_url == "http://172.17.0.5:11434"
+        assert chat._base_url == "http://127.0.0.1:11434"
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434",
+            "http://127.8.9.10:11434",
+            "http://[::1]:11434",
+        ],
+    )
+    def test_ollama_on_loopback_stays_bare(self, base_url: str) -> None:
+        chat = build_chat(ChatConfig(provider="ollama", base_url=base_url))
+
+        assert isinstance(chat, OllamaChat)
+        assert not isinstance(chat, RedactingChat)
+
+    @pytest.mark.parametrize(
+        "base_url",
+        ["http://172.17.0.5:11434", "http://gpu-box.lan:11434", "https://ollama.example.com"],
+    )
+    def test_ollama_off_loopback_is_redacted_with_the_default_patterns(self, base_url: str) -> None:
+        """ADR-0028: a remote Ollama is egress, so it gets the cloud path's wrapper."""
+        chat = build_chat(ChatConfig(provider="ollama", base_url=base_url))
+
+        assert isinstance(chat, RedactingChat)
+        assert isinstance(chat._inner, OllamaChat)
+        assert chat._redaction.patterns == DEFAULT_PATTERNS
 
     def test_ollama_honors_an_explicit_redaction_config(self) -> None:
         """ADR-0017 decision 4: local Ollama is bare by default, with redaction
