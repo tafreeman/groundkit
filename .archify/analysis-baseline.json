@@ -58,8 +58,8 @@
     {
       "id": "COUP-187bc40b07ac",
       "code": "coupling/internal-leak",
-      "reason": "Grouping: kernel is 13 files across 6 packages by design, so it has no single entry module.",
-      "sha256": "1209ff1745d393a852d77a8361f1a17e032b35109722a20657ef8278f7303b72"
+      "reason": "Grouping: kernel is 15 files across 6 packages by design, so it has no single entry module.",
+      "sha256": "23f8de629d91c305c0668f0914924d516131f146b16102d364c2b2a63de71f5f"
     },
     {
       "id": "COUP-20c9dd3c62e6",
@@ -77,7 +77,7 @@
       "id": "COUP-6ee6ff550863",
       "code": "coupling/internal-leak",
       "reason": "Grouping: core spans six packages and its public entry is src/groundkit/__init__.py; protocol seams are held by assert_signature_parity, not import paths.",
-      "sha256": "a134180c041aa38c8002807853292d5418a202bef427b5780d56423dbed6051e"
+      "sha256": "c0bc1b7de8992b13a21dc4587b788ad4eeb308e6850bd9c433e06ccdef0b7c91"
     },
     {
       "id": "COUP-e5f8bb5bda56",
@@ -89,7 +89,7 @@
       "id": "COUP-f240d2bd0eb4",
       "code": "coupling/internal-leak",
       "reason": "Grouping: providers/__init__.py sits in kernel so core can import the Protocol ports; that leaves the providers group no entry file by construction.",
-      "sha256": "857c71c6c0c44bf83edd82dc61e1d7c719d85d991d3f130c80bd62c8cb5eee7f"
+      "sha256": "e6aa7f7ab3aaa2bd8b2b8dfdb0d4f05ce665760570a1a855e6e2050dd84d0653"
     }
   ]
 }
