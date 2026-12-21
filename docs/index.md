@@ -43,14 +43,12 @@ not built yet; see [Known limitations](limitations.md).
 
 ## Status
 
-!!! note "v0.2.1 is on PyPI, with one first-use defect"
+!!! note "v0.2.2 is on PyPI"
 
     Every phase in
     [SPEC.md](https://github.com/tafreeman/groundkit/blob/main/SPEC.md) §9 is
-    marked done, and `pip install groundkit` works. In 0.2.1, leaving `--index-dir`
-    at its default (a relative path) makes every command after the first crash. It
-    is fixed on `main` but not yet released, so install from source or pass an
-    absolute `--index-dir` (see [Installation](getting-started/installation.md)).
+    marked done, and `pip install groundkit` works. 0.2.2 fixes the crash that
+    0.2.1 had when `--index-dir` was left at its default.
     [Known limitations](limitations.md) is the authoritative list of what does not
     work.
 

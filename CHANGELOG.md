@@ -11,9 +11,7 @@ it scored.
 
 ## [Unreleased]
 
-Development version `0.2.2.dev0` on `main`, so a source install no longer
-reports the same version as the PyPI `0.2.1` release that has the
-relative-`--index-dir` crash. Nothing is published under this version.
+## [0.2.2] - 2026-12-21
 
 ### Added
 
@@ -660,7 +658,8 @@ Named here because they are v1 scope that did not ship, not oversights.
 - No authentication, no rate limiting, and no multi-tenancy on the service
   surface.
 
-[Unreleased]: https://github.com/tafreeman/groundkit/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/tafreeman/groundkit/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/tafreeman/groundkit/releases/tag/v0.2.2
 [0.2.1]: https://github.com/tafreeman/groundkit/releases/tag/v0.2.1
 [0.2.0]: https://github.com/tafreeman/groundkit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tafreeman/groundkit/releases/tag/v0.1.0

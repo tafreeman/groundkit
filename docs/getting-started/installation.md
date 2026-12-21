@@ -7,28 +7,6 @@ other running services.
 groundkit targets Python 3.11+ and uses [uv](https://docs.astral.sh/uv/), a Python
 package and environment manager, to create environments and lock dependencies.
 
-## Which install gets which fixes
-
-The current PyPI release is 0.2.1, and it has one defect that matters on first use.
-If you leave `--index-dir` at its default, which is the relative path `.groundkit`,
-every command after the first one fails with `ValueError: relative path can't be
-expressed as a file URI`. The fix is already on `main` but has not been published in
-a PyPI release yet, so until the next release, do one of these:
-
-- Install from source to get the fix:
-
-    ```bash
-    pip install "git+https://github.com/tafreeman/groundkit.git"
-    ```
-
-- Install 0.2.1 from PyPI (below) and always pass an absolute `--index-dir`, as the
-  [Quickstart](quickstart.md) does.
-
-A clone of the repository (see [From a clone](#from-a-clone)) also runs `main`, so it
-includes the fix as well. You can check which one you have with `grk --version`.
-A source install or clone reports a development version while a PyPI install reports
-`0.2.1`.
-
 ## From PyPI
 
 ```bash
@@ -45,9 +23,7 @@ The base installation needs no credentials.
 ## From a clone
 
 Use a clone to develop against groundkit (see
-[Development install](#development-install)) or to run the eval harness on
-0.2.1. The 0.2.1 wheel does not include the golden corpus that `grk eval`
-scores, while `main` does include it in the wheel (see `CHANGELOG.md`, Unreleased).
+[Development install](#development-install)).
 
 ```bash
 git clone https://github.com/tafreeman/groundkit

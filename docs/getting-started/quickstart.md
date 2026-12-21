@@ -12,11 +12,8 @@ grk ingest notes.md --index-dir "$PWD/.groundkit"
 grk search "citation offsets" --index-dir "$PWD/.groundkit" --json > results.json
 ```
 
-The absolute `--index-dir` matters on version 0.2.1, which is the current PyPI
-release. With the default relative path `.groundkit`, every command after the first
-one fails with `ValueError: relative path can't be expressed as a file URI`. The
-`main` branch fixes this defect, but the fix is not released yet; see
-[Installation](installation.md#which-install-gets-which-fixes). If you are working
+The absolute `--index-dir` matters only on version 0.2.1, where the default
+relative path crashes every command after the first. If you are working
 from a clone, run `uv sync` instead of installing from PyPI, and prefix each `grk`
 command with `uv run`.
 
