@@ -1,16 +1,12 @@
 # Known limitations
 
 What groundkit does not do, does only partly, or does with a known defect. This
-file describes the `main` branch. The latest PyPI release is 0.2.1
-(2026-09-23). An entry says so when it applies to one release only, and says
+file describes the `main` branch. The latest PyPI release is 0.2.2
+(2026-12-21). An entry says so when it applies to one release only, and says
 "by design" when the limit is a decision rather than a bug.
 
 ## Read this first
 
-- **0.2.1 only: the default relative `--index-dir` crashes.** Every command
-  after the first fails with `ValueError: relative path can't be expressed as a
-  file URI`. `main` fixes it (see `CHANGELOG.md`, Unreleased). Until the next
-  release, install from source or pass an absolute `--index-dir`.
 - **`grk ingest` cannot read local `.pdf` or `.html` files.** It reads `.md`,
   `.markdown` and `.txt`, and `http(s)` URLs.
 - **`search` does not re-check its results against their sources.**

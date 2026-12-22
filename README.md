@@ -87,29 +87,12 @@ read PDF or HTML files from disk.
 
 You need Python 3.11, 3.12 or 3.13.
 
-**Which install should I use?** The current PyPI release is 0.2.1. In 0.2.1,
-if you leave `--index-dir` at its default (the relative path `.groundkit`),
-every command after the first fails with
-`ValueError: relative path can't be expressed as a file URI`. This is fixed on
-the `main` branch but not yet in a PyPI release. Until the next release, pick
-one:
+```bash
+python -m pip install groundkit
+```
 
-- **To get the fix,** install from source (the `main` branch):
-
-  ```bash
-  python -m pip install "git+https://github.com/tafreeman/groundkit.git"
-  ```
-
-- **To use the PyPI release (0.2.1),** always pass an absolute `--index-dir`,
-  as the example below does:
-
-  ```bash
-  python -m pip install groundkit
-  ```
-
-Both installs report version `0.2.1` (`grk --version`), so the version number
-does not tell you whether you have the fix. If you are not sure, pass an
-absolute `--index-dir`; it works on both.
+The examples below pass an absolute `--index-dir`. In 0.2.1, leaving it at the
+default crashes every command after the first; 0.2.2 fixes that.
 
 To work on groundkit itself, clone it and use [uv](https://docs.astral.sh/uv/)
 (a Python package manager). Then put `uv run` in front of each `grk` command.
@@ -263,8 +246,7 @@ HTTP at `/mcp`:
 | `GET /v1/collections` | `list_collections` |
 | `GET /v1/collections/{collection}` | `index_status` |
 
-The `main` branch also has `GET /healthz` and `GET /readyz` health checks.
-They are not in 0.2.1.
+It also has `GET /healthz` and `GET /readyz` health checks, added in 0.2.2.
 
 The server has **no authentication**. It binds to `127.0.0.1` by default and
 refuses any other address unless you pass `--allow-remote-access`. Anyone who
@@ -346,8 +328,6 @@ The main ones are below. The full, current list is in
 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
 
 - `grk ingest` does not read `.pdf` or `.html` files from disk yet.
-- The 0.2.1 PyPI release has the relative `--index-dir` bug described in
-  [Install](#1-install).
 - Hybrid search cannot answer "nothing found".
 - Adding `--dense` to an existing collection does nothing. Start a new one.
 - A change to how documents are split does not re-split an existing
@@ -361,7 +341,7 @@ The main ones are below. The full, current list is in
 
 ## Project status
 
-- Latest release: **0.2.1** (2026-09-23). Changes since then are on `main` and
+- Latest release: **0.2.2** (2026-12-21). Changes since then are on `main` and
   listed under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
 - All seven planned build phases are done. See [SPEC.md](SPEC.md) section 9.
 - CI runs lint, type checks, tests on Python 3.11 to 3.13, a strict docs build

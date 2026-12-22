@@ -33,10 +33,8 @@ client at it, because the server never creates one:
 grk ingest ./docs --index-dir "$PWD/.groundkit"
 ```
 
-The absolute `--index-dir` avoids a defect in 0.2.1, the current PyPI release, where
-the default relative path crashes every command after the first (fixed on `main`, not
-yet released; see
-[Installation](../getting-started/installation.md#which-install-gets-which-fixes)).
+The absolute `--index-dir` avoids a defect in 0.2.1, where the default relative
+path crashes every command after the first. 0.2.2 fixes it.
 This command writes a collection named `default` under `.groundkit/`, and every
 request below uses that name when it does not specify one. If you want dense or hybrid
 retrieval to be available to the client, follow the

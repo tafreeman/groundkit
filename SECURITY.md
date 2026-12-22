@@ -15,9 +15,9 @@ on this repository. Please do not open public issues for security reports.
 ## Version scope
 
 This page describes the `main` branch, not necessarily what `pip install
-groundkit` installs. The published PyPI release is v0.2.1 (2026-09-23). Inbound
+groundkit` installs. The published PyPI release is v0.2.2 (2026-12-21). Inbound
 DNS-rebinding protection (`Host` validation, ADR-0024) shipped in v0.2.0; the
-v0.1.0 wheel does not have it. See the `[0.2.1]` and `[0.2.0]` sections of
+v0.1.0 wheel does not have it. See the `[0.2.2]`, `[0.2.1]` and `[0.2.0]` sections of
 [CHANGELOG.md](https://github.com/tafreeman/groundkit/blob/main/CHANGELOG.md)
 for what each release contains.
 
