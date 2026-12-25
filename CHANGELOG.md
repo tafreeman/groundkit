@@ -48,6 +48,15 @@ it scored.
   runs, via the new `explain_search`. groundkit builds no ANN index yet, so
   the script fails on every existing dense collection; that is the finding.
 
+### Security
+
+- The `pdf` extra now requires `pypdf>=7.2,<8`. Every earlier version has
+  CVE-2026-150312 (GHSA-vxwm-8m4v-3m2w): a crafted PDF can use excessive
+  memory. A citation into a PDF ingested with an older pypdf no longer
+  verifies, because the stored extractor version differs. Re-ingesting skips a
+  document whose extracted text is unchanged, so ingest it into a new
+  collection instead.
+
 ### Fixed
 
 - The outbound endpoint guard now refuses IPv6 site-local addresses

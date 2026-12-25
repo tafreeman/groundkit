@@ -114,7 +114,7 @@ otel = [
 # proof-non-continue-on-error rule (SPEC.md §3) is satisfied by the default
 # test suite itself.
 pdf = [
-  "pypdf>=6.15,<7",
+  "pypdf>=7.2,<8",
 ]
 html = [
   "beautifulsoup4>=4.12,<5",
@@ -135,7 +135,7 @@ dev = [
   "opentelemetry-sdk>=1.27,<2",
   "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
   "opentelemetry-exporter-otlp-proto-grpc>=1.27,<2",
-  "pypdf>=6.15,<7",
+  "pypdf>=7.2,<8",
   "beautifulsoup4>=4.12,<5",
 ]
 # Docs site (Phase 7). A separate group, not part of `dev`: the docs build is
