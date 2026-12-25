@@ -52,10 +52,11 @@ it scored.
 
 - The `pdf` extra now requires `pypdf>=7.2,<8`. Every earlier version has
   CVE-2026-150312 (GHSA-vxwm-8m4v-3m2w): a crafted PDF can use excessive
-  memory. A citation into a PDF ingested with an older pypdf no longer
-  verifies, because the stored extractor version differs. Re-ingesting skips a
-  document whose extracted text is unchanged, so ingest it into a new
-  collection instead.
+  memory. groundkit has no PDF loader yet, so the rest applies only to PDFs
+  ingested through your own loader: a citation into one ingested with an older
+  pypdf no longer verifies, because the stored extractor version differs.
+  Re-ingesting skips a document whose extracted text is unchanged, so ingest it
+  into a new collection instead.
 
 ### Fixed
 

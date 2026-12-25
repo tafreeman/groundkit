@@ -641,7 +641,7 @@ alternatives considered.
 
 ### 9.1 Library choices
 
-**PDF: [`pypdf`](https://pypi.org/project/pypdf/), pinned `pypdf>=6.15,<7`.**
+**PDF: [`pypdf`](https://pypi.org/project/pypdf/), pinned `pypdf>=7.2,<8`.**
 Pure Python (no compiled extension, so no per-platform wheel risk on any of
 3.11/3.12/3.13), BSD-3-Clause licensed (no license friction against this
 repo's MIT), actively maintained, and exposes its version through the
@@ -651,8 +651,9 @@ bound style is this repo's usual one (`lancedb>=0.13,<1`,
 `sentence-transformers>=3,<6` — a floor near a known-good release, a ceiling
 at the next major so an unreviewed breaking change never enters silently).
 
-**The floor is `6.15`, not the `5.1` this section originally specified, and
-the reason is security rather than taste.** That bound was written against a
+**The floor is now `7.2`: every earlier version has CVE-2026-150312
+(GHSA-vxwm-8m4v-3m2w).** It was `6.15` before that, not the `5.1` this section
+originally specified, for the same kind of reason. The `5.1` bound was written against a
 snapshot in which "the latest release is 5.6.0". By the time Wave 3 was built,
 `pip-audit` reported **37 advisories against the 5.x line** (`pypdf 5.9.0`,
 the newest release the original `<6` ceiling admitted), whose fixes land
