@@ -8,10 +8,12 @@ Async methods are driven with ``asyncio.run()`` inside sync test functions
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 
 import pytest
 
+from groundkit.config import RetrievalConfig
 from groundkit.contracts import Chunk
 from groundkit.index.bm25 import BM25Index
 from groundkit.index.metadata import SQLiteMetadataStore
@@ -212,6 +214,78 @@ class TestBM25Index:
         backward_ids = [chunk.chunk_id for chunk, _ in backward_index.search("term", top_k=2)]
 
         assert forward_ids == backward_ids == ["alpha", "beta"]
+
+
+# Reference values, worked by hand from the Okapi BM25 formula with k1=1.5 and
+# b=0.75:
+#
+#   idf(t)   = ln((N - df + 0.5) / (df + 0.5) + 1)
+#   score(d) = sum of idf(t) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(d) / avg))
+#
+# The collection has N=3 chunks of 3, 6 and 3 tokens, so avg=4. The query is
+# "apple cherry".
+#
+#   apple:  df=2, idf = ln(1.5 / 2.5 + 1) = ln(8/5)
+#   cherry: df=1, idf = ln(2.5 / 1.5 + 1) = ln(8/3)
+#
+#   short (len 3): 1 - b + b * 3/4 = 13/16, so k1 * that = 39/32
+#     apple tf=2:  2 * 5/2 / (2 + 39/32) = 160/103
+#   long  (len 6): 1 - b + b * 6/4 = 11/8, so k1 * that = 33/16
+#     apple tf=1:  5/2 / (1 + 33/16)     = 40/49
+#     cherry tf=3: 3 * 5/2 / (3 + 33/16) = 40/27
+#
+# The third chunk holds neither term, so it is not returned.
+_REFERENCE_QUERY = "apple cherry"
+_REFERENCE_SCORES = [
+    ("long", math.log(8 / 5) * 40 / 49 + math.log(8 / 3) * 40 / 27),
+    ("short", math.log(8 / 5) * 160 / 103),
+]
+
+
+def _reference_chunks() -> list[Chunk]:
+    return [
+        _make_chunk("apple apple banana", chunk_id="short", chunk_index=0),
+        _make_chunk("apple cherry cherry cherry date date", chunk_id="long", chunk_index=1),
+        _make_chunk("banana date elderberry", chunk_id="neither", chunk_index=2),
+    ]
+
+
+def _assert_reference_scores(results: list[tuple[Chunk, float]]) -> None:
+    assert [chunk.chunk_id for chunk, _ in results] == [name for name, _ in _REFERENCE_SCORES]
+    assert [score for _, score in results] == pytest.approx(
+        [score for _, score in _REFERENCE_SCORES]
+    )
+
+
+class TestBM25ReferenceValues:
+    """Exact scores. Ordering and ``score > 0`` checks pass under a wrong formula."""
+
+    def test_default_index_scores_match_hand_worked_values(self) -> None:
+        index = BM25Index()
+        index.index_chunks(_reference_chunks())
+
+        _assert_reference_scores(index.search(_REFERENCE_QUERY))
+
+    def test_from_store_defaults_match_hand_worked_values(self, tmp_path: Path) -> None:
+        """``from_store`` declares its own ``k1``/``b`` defaults."""
+
+        async def _search() -> list[tuple[Chunk, float]]:
+            store = await SQLiteMetadataStore.open(tmp_path, "col")
+            try:
+                await store.upsert_document(source="doc.md", document_id="doc-1", content_hash="h1")
+                await store.add_chunks(_reference_chunks(), source="doc.md")
+                rebuilt = await BM25Index.from_store(store)
+                return rebuilt.search(_REFERENCE_QUERY)
+            finally:
+                await store.close()
+
+        _assert_reference_scores(asyncio.run(_search()))
+
+    def test_retrieval_config_defaults_match_the_reference_parameters(self) -> None:
+        """``Retriever`` passes these to ``from_store``, so they are what searches use."""
+        config = RetrievalConfig()
+
+        assert (config.bm25_k1, config.bm25_b) == (1.5, 0.75)
 
 
 class TestBM25FromStore:
