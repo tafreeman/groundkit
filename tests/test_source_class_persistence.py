@@ -19,12 +19,14 @@ configured here).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from groundkit.contracts import Document, SearchResponse
+from groundkit.config import ChunkingConfig
+from groundkit.contracts import Document, SearchResponse, SourceClass
 from groundkit.errors import StorageError
 from groundkit.index.metadata import SCHEMA_VERSION, SQLiteMetadataStore
 from groundkit.index.protocols import DocumentRecord, DocumentRecordStoreProtocol
@@ -339,3 +341,80 @@ def test_fetch_chunk_reports_the_ingested_class_not_the_text_default(tmp_path: P
     # never be read-and-sliced as though it were plain text.
     assert response.verification == "unresolvable"
     assert response.content is None
+
+
+# -- The skip key covers the extractor identity (ADR-0009, ADR-0016) -----------
+
+
+def test_reingest_after_an_extractor_upgrade_refreshes_the_stored_identity(
+    tmp_path: Path,
+) -> None:
+    """Re-ingest is ADR-0016 decision 2's remedy, so it must not skip.
+
+    An extractor upgrade that leaves the text identical changes nothing but
+    the identity. Skipping on that left the old one stored, and every citation
+    into the document failed to verify with no way to repair it in place.
+    """
+    source = str(tmp_path / "a.pdf")
+
+    def extracted(extractor: str) -> Document:
+        return Document(
+            source=source,
+            content="Extracted PDF text about turbines and hydrofoils.",
+            source_class="extracted",
+            extractor=extractor,
+        )
+
+    async def run() -> tuple[list[tuple[int, int]], list[DocumentRecord]]:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            tallies = []
+            for extractor in ("pdf-x/1", "pdf-x/2", "pdf-x/2"):
+                indexer = Indexer(store, _StubLoader(extracted(extractor)))
+                report = await indexer.index_source(source)
+                tallies.append((report.documents_indexed, report.documents_skipped))
+            return tallies, list((await store.get_document_records()).values())
+        finally:
+            await store.close()
+
+    tallies, records = asyncio.run(run())
+
+    # first ingest, upgrade, then an unchanged re-run that must still skip
+    assert tallies == [(1, 0), (1, 0), (0, 1)]
+    assert [record.extractor for record in records] == ["pdf-x/2"]
+
+
+@pytest.mark.parametrize("source_class", ["text", "snapshot"])
+def test_documents_without_an_extractor_keep_their_stored_fingerprint(
+    tmp_path: Path, source_class: SourceClass
+) -> None:
+    """Adding the extractor to the key must not re-embed everything else.
+
+    Pins the ADR-0009 three-input digest for documents with no extractor, so
+    existing collections keep matching it and are not rebuilt.
+    """
+    doc = Document(
+        source=str(tmp_path / "a.md"),
+        content="Plain text that no extractor touched.",
+        source_class=source_class,
+    )
+    expected = hashlib.sha256(
+        b"".join(
+            part + b"\0"
+            for part in (
+                doc.content.encode(),
+                b"RecursiveChunker",
+                ChunkingConfig().model_dump_json().encode(),
+            )
+        )
+    ).hexdigest()
+
+    async def run() -> str | None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            await Indexer(store, _StubLoader(doc)).index_source(doc.source)
+            return await store.get_document_hash(doc.source)
+        finally:
+            await store.close()
+
+    assert asyncio.run(run()) == expected

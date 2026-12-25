@@ -84,6 +84,9 @@ the same reason: the alternative is returning confidently wrong text.
 
 **Consequence, stated rather than discovered:** upgrading a PDF library invalidates existing
 `extracted` documents. Pre-1.0 the remedy is re-ingest, consistent with ADR-0004 decision 5.
+Re-ingest does not skip them, because the extractor identity is part of the skip key
+([ADR-0009](ADR-0009-incremental-skip-key-is-a-processing-fingerprint.md), amendment of
+2026-12-25).
 
 ### 3. HTML is `extracted`, and tags are stripped
 

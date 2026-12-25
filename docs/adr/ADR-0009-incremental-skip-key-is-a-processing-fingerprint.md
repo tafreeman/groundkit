@@ -132,3 +132,29 @@ knows decides a document's stored chunks, not over its content alone.**
   no-backfill trap, deliberately left as-is here.
 - SPEC.md §2 (fail closed; no silent divergence between configuration and
   persisted state).
+
+## Amendment (2026-12-25) — the extractor identity is a fourth input
+
+Decision 1 names three inputs. For an `extracted` document that was one short.
+[ADR-0016](ADR-0016-citation-verifiability-for-extracted-and-remote-sources.md)
+stores the extractor identity on the document row and refuses a citation whose
+identity no longer matches, naming re-ingest as the remedy. An extractor upgrade
+that left the text identical changed none of the three inputs, so re-ingest
+skipped the document and the remedy did nothing.
+
+**`Document.extractor` now joins the fingerprint when it is set.** It is left out
+entirely when it is `None`, so `text` and `snapshot` digests are unchanged and
+those documents are neither rewritten nor re-embedded. `source_class` needs no
+separate entry: `Document` requires an extractor for `extracted` and refuses one
+for any other class.
+
+**Cost.** Every existing `extracted` document is rewritten once on its next
+ingest, including any already on the current extractor, and re-embedded on a
+dense collection. Each later extractor upgrade does the same for the documents
+it touches.
+
+**Not taken: updating the stored identity without rewriting.** When the text is
+identical the old chunks and vectors are still correct, so a metadata-only write
+would avoid the re-embed. It needs a new `MetadataStoreProtocol` method, which
+every implementer would have to add. Revisit if re-embedding after an upgrade
+proves expensive.
