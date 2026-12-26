@@ -50,7 +50,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy                           # strict; files = src/groundkit + tests
 uv run pytest --cov --cov-report=term
-uv run coverage report                # whole-package 80% gate
+uv run coverage report                # whole-package 94% gate
 ```
 
 - **lint:** `ruff check .` then `ruff format --check .`. Line length is 100 and
@@ -102,8 +102,9 @@ cost. Label your PR if your change touches the path one of them proves.
 
 ## Two coverage gates, and why both exist
 
-CI's `test` job runs `coverage report` for the whole package (`fail_under = 80`,
-`precision = 2`, so 79.99% fails) **and** a narrower gate over the core modules.
+CI's `test` job runs `coverage report` for the whole package (`fail_under = 94`,
+`precision = 2`, so 93.99% fails) **and** a narrower gate over the core modules,
+whose 80% floor is the one SPEC.md §8 sets.
 The second gate parses its include pattern out of `pyproject.toml` at run time.
 Run it the same way rather than pasting today's module list:
 

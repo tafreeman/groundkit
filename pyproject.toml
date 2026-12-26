@@ -199,13 +199,14 @@ addopts = "-q"
 # ([tool.groundkit.coverage] below, enforced by a separate `coverage report
 # --include=...` step in ci.yml so a well-covered peripheral module — e.g.
 # providers/embeddings.py, an optional provider — can never offset an
-# under-tested core module). precision = 2 so 79.99% fails instead of
-# rounding up.
+# under-tested core module). precision = 2 so 93.99% fails instead of
+# rounding up. This floor sits a few points under measured coverage so a
+# real drop fails CI; the core subset keeps the 80 that SPEC.md §8 sets.
 [tool.coverage.run]
 source = ["groundkit"]
 
 [tool.coverage.report]
-fail_under = 80
+fail_under = 94
 precision = 2
 
 # SPEC.md §8: "coverage floor 80% on the core subset (retrieval, chunking,
@@ -281,7 +282,7 @@ precision = 2
 #    creates is non-recording: no export, no config, no error, and nothing
 #    about what `grk search` returns changes. With the extra installed, the
 #    module still decides nothing about the response — only what gets shipped
-#    to a collector alongside it. It is covered by the whole-package 80% gate
+#    to a collector alongside it. It is covered by the whole-package gate
 #    instead, the same treatment `service/` gets for the same reason.
 #
 # 5. `extraction.py` (ADR-0016 Wave 3) is IN, added explicitly on note 3's
