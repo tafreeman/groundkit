@@ -50,7 +50,7 @@ jobs:
   # it documents the gates without enforcing them. SPEC.md §8 ("a failing gate
   # blocks the phase") reads as a requirement that the gate be in the path.
   gates:
-    uses: ./.github/workflows/release-gates.yml
+    uses: ./.github/workflows/release-gates.yml  # zizmor: ignore[self-repository]
     with:
       # The release tag is the version claim under review. The gate refuses to
       # let a tag and pyproject.toml's version disagree — see the parity step
@@ -63,9 +63,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           python-version: "3.11"
+          # A release is built from the lockfile, never from a cache another run wrote.
+          enable-cache: false
 
       - name: Build sdist and wheel
         run: uv build
