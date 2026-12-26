@@ -135,6 +135,7 @@ def test_lowered_or_removed_floors_are_flagged(before: str, after: str, flagged:
             False,
         ),
         ('[tool.coverage.report]\ninclude = ["a.py"]', "[tool.coverage.report]", False),
+        ("[tool.pytest]", '[tool.pytest]\npython_functions = ["test_kept"]', True),
         (
             '[[tool.mypy.overrides]]\nmodule = "a.*"\nwarn_unreachable = true',
             "[tool.mypy]",

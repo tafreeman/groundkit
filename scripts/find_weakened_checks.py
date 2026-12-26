@@ -51,7 +51,7 @@ TOOLS = frozenset({"coverage", "groundkit", "mypy", "pytest", "ruff"})
 #: Lists of what a tool checks, where a lost entry means less is checked.
 SCOPE_KEYS = frozenset({"core_subset", "extend-select", "files", "select", "source", "testpaths"})
 #: Lists that limit a tool to their entries, so starting one means less is checked.
-ONLY_KEYS = frozenset({"include"})
+ONLY_KEYS = frozenset({"include", "python_classes", "python_files", "python_functions"})
 SKIP_NAMES = frozenset(
     {"expectedFailure", "importorskip", "skip", "skipIf", "skipUnless", "skipif", "xfail"}
 )
