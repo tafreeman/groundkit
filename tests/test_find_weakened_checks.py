@@ -324,6 +324,7 @@ def test_workflow_edits_are_flagged_but_action_version_bumps_are_not() -> None:
     [
         ".archify/analysis.config.json",
         ".gitleaks.toml",
+        "pytest.ini",
         ".pre-commit-config.yaml",
         "scripts/check_bm25_floor.py",
     ],
