@@ -122,6 +122,29 @@ def test_lowered_or_removed_floors_are_flagged(before: str, after: str, flagged:
             '[tool.groundkit.coverage]\ncore_subset = ["a.py", "b.py"]',
             False,
         ),
+        # This list limits the tool to its entries, so starting or shortening it counts.
+        ("[tool.coverage.report]", '[tool.coverage.report]\ninclude = ["a.py"]', True),
+        (
+            '[tool.coverage.report]\ninclude = ["a.py", "b.py"]',
+            '[tool.coverage.report]\ninclude = ["a.py"]',
+            True,
+        ),
+        (
+            '[tool.coverage.report]\ninclude = ["a.py"]',
+            '[tool.coverage.report]\ninclude = ["a.py", "b.py"]',
+            False,
+        ),
+        ('[tool.coverage.report]\ninclude = ["a.py"]', "[tool.coverage.report]", False),
+        (
+            '[[tool.mypy.overrides]]\nmodule = "a.*"\nwarn_unreachable = true',
+            "[tool.mypy]",
+            True,
+        ),
+        (
+            '[[tool.mypy.overrides]]\nmodule = "a.*"\nignore_errors = true',
+            "[tool.mypy]",
+            False,
+        ),
         ('[project]\nversion = "1"', '[project]\nversion = "2"', False),
     ],
 )
