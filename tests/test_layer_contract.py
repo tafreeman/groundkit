@@ -13,7 +13,9 @@ upward. Dependencies point downward only::
 
 Every ``import`` anywhere in the AST counts, including ones inside
 ``if TYPE_CHECKING:`` blocks and function bodies, and so does every parent
-package ``__init__.py`` that an import executes at runtime. Complements
+package ``__init__.py`` that an import executes at runtime. A name that
+``groundkit.providers`` loads lazily also counts as its defining submodule,
+whether it is imported or read as an attribute. Complements
 ``test_deterministic_core.py``, which expresses per-module rules (for example
 "providers.protocols yes, providers.llm no") that a layer glob cannot.
 
@@ -24,11 +26,14 @@ from ``groundkit.retrieval.search`` and this test fails.
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import re
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+
+import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
 _CONFIG = _REPO / ".archify" / "analysis.config.json"
@@ -36,6 +41,9 @@ _SRC = _REPO / "src"
 _PACKAGE = "groundkit"
 _SOURCE_SUFFIXES = (".py", ".pyi")
 _EXTRA_ROOTS = ("evals", "scripts")
+_LAZY_PACKAGE = "groundkit.providers"
+# Read from the runtime module: the ``.pyi`` stub that type checkers see has no ``_LAZY``.
+_LAZY: dict[str, str] = vars(importlib.import_module(_LAZY_PACKAGE))["_LAZY"]
 
 
 @dataclass(frozen=True)
@@ -139,13 +147,52 @@ def _importer_package(rel: str) -> list[str] | None:
     return parts[:-1]
 
 
+def _lazy_modules(package: str, name: str) -> list[str]:
+    """Modules that define the lazy export ``name`` of ``package`` (``*`` for all).
+
+    ``groundkit.providers`` resolves some names in ``__getattr__``, so an import
+    of one executes a submodule that no import statement spells out. The table is
+    the package's own ``_LAZY``, so a new export is covered without edits here.
+    """
+    lazy = _LAZY if package == _LAZY_PACKAGE else {}
+    if name == "*":
+        return sorted(set(lazy.values()))
+    return [lazy[name]] if name in lazy else []
+
+
+def _lazy_attribute_reads(tree: ast.AST, bound: dict[str, str]) -> list[tuple[int, str]]:
+    """(line, module) for lazy exports read as attributes, ``providers.OllamaChat``.
+
+    ``bound`` maps each name an import binds to the dotted path it stands for.
+    Scope and rebinding are ignored, which can only refuse more, never less.
+    """
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        parts = [node.attr]
+        value = node.value
+        while isinstance(value, ast.Attribute):
+            parts.insert(0, value.attr)
+            value = value.value
+        if not isinstance(value, ast.Name) or value.id not in bound:
+            continue
+        package = ".".join([bound[value.id], *parts[:-1]])
+        found.extend((node.lineno, m) for m in _lazy_modules(package, parts[-1]))
+    return found
+
+
 def _imported_modules(rel: str, tree: ast.AST) -> list[tuple[int, str]]:
     """(line, absolute dotted module) for every groundkit import in the tree."""
     package = _importer_package(rel)
     found: list[tuple[int, str]] = []
+    bound: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend((node.lineno, a.name) for a in node.names)
+            for a in node.names:
+                top = a.name.split(".")[0]
+                bound[a.asname or top] = a.name if a.asname else top
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 if package is None:
@@ -161,6 +208,9 @@ def _imported_modules(rel: str, tree: ast.AST) -> list[tuple[int, str]]:
                 continue
             found.append((node.lineno, base))
             found.extend((node.lineno, f"{base}.{a.name}") for a in node.names if a.name != "*")
+            found.extend((node.lineno, m) for a in node.names for m in _lazy_modules(base, a.name))
+            bound.update({a.asname or a.name: f"{base}.{a.name}" for a in node.names})
+    found.extend(_lazy_attribute_reads(tree, bound))
     return [(ln, m) for ln, m in found if m == _PACKAGE or m.startswith(f"{_PACKAGE}.")]
 
 
@@ -177,10 +227,30 @@ def _targets(module: str) -> list[str]:
     return files
 
 
+def _file_violations(rel: str, src_layer: str, tree: ast.AST) -> list[str]:
+    """Every upward import in one file, given the layer the file belongs to."""
+    layers = _layers()
+    rule = _rules()[src_layer]
+    violations: list[str] = []
+    seen: set[tuple[int, str]] = set()
+    for line, module in _imported_modules(rel, tree):
+        for target in _targets(module):
+            if target == rel or (line, target) in seen:
+                continue
+            seen.add((line, target))
+            dst_layer = _layer_of(target, layers)
+            if dst_layer is None or dst_layer == src_layer or dst_layer in rule.allow:
+                continue
+            violations.append(
+                f"{rel}:{line} imports {module} ({src_layer} -> {dst_layer}): {rule.reason}"
+                f" [resolved to {target}]"
+            )
+    return violations
+
+
 @cache
 def _violations() -> tuple[list[str], list[str]]:
     layers = _layers()
-    rules = _rules()
     unmatched: list[str] = []
     violations: list[str] = []
     for rel in _source_files():
@@ -189,20 +259,7 @@ def _violations() -> tuple[list[str], list[str]]:
             unmatched.append(rel)
             continue
         tree = ast.parse((_REPO / rel).read_text(encoding="utf-8"), filename=rel)
-        rule = rules[src_layer]
-        seen: set[tuple[int, str]] = set()
-        for line, module in _imported_modules(rel, tree):
-            for target in _targets(module):
-                if target == rel or (line, target) in seen:
-                    continue
-                seen.add((line, target))
-                dst_layer = _layer_of(target, layers)
-                if dst_layer is None or dst_layer == src_layer or dst_layer in rule.allow:
-                    continue
-                violations.append(
-                    f"{rel}:{line} imports {module} ({src_layer} -> {dst_layer}): {rule.reason}"
-                    f" [resolved to {target}]"
-                )
+        violations.extend(_file_violations(rel, src_layer, tree))
     return unmatched, violations
 
 
@@ -242,3 +299,46 @@ def test_resolver_counts_parent_init_and_submodule() -> None:
     assert "src/groundkit/providers/__init__.py" in _targets("groundkit.providers.protocols")
     assert _module_file("groundkit.retrieval.search") == "src/groundkit/retrieval/search.py"
     assert _module_file("groundkit.retrieval.nope") is None
+
+
+_PROBES = [
+    ("src/groundkit/retrieval/probe.py", "core"),
+    ("src/groundkit/service/probe.py", "service"),
+]
+
+_LAZY_SPELLINGS = [
+    "from groundkit.providers import {name}",
+    "from groundkit.providers import {name} as alias",
+    "from ..providers import {name}",
+    "from groundkit.providers import *",
+    "import groundkit.providers\ngroundkit.providers.{name}",
+    "import groundkit.providers as p\np.{name}",
+    "import groundkit\ngroundkit.providers.{name}",
+    "from groundkit import providers\nproviders.{name}",
+    "from .. import providers as p\np.{name}",
+]
+
+
+def _probe(rel: str, layer: str, source: str) -> list[str]:
+    return _file_violations(rel, layer, ast.parse(source))
+
+
+@pytest.mark.parametrize(("rel", "layer"), _PROBES)
+@pytest.mark.parametrize("spelling", _LAZY_SPELLINGS)
+def test_lazy_provider_export_is_refused(spelling: str, rel: str, layer: str) -> None:
+    found = _probe(rel, layer, spelling.format(name="OllamaChat"))
+    assert any("src/groundkit/providers/llm.py" in v for v in found), found
+
+
+@pytest.mark.parametrize("name", sorted(_LAZY))
+def test_every_lazy_export_is_counted_as_its_defining_module(name: str) -> None:
+    found = _probe(*_PROBES[0], f"from groundkit.providers import {name}")
+    defining = _module_file(_LAZY[name])
+    assert any(f"[resolved to {defining}]" in v for v in found), found
+
+
+@pytest.mark.parametrize(("rel", "layer"), _PROBES)
+# A star import takes the lazy names too, so it has no allowed form.
+@pytest.mark.parametrize("spelling", [s for s in _LAZY_SPELLINGS if not s.endswith("*")])
+def test_eager_protocol_stays_allowed(spelling: str, rel: str, layer: str) -> None:
+    assert _probe(rel, layer, spelling.format(name="ChatProtocol")) == []
