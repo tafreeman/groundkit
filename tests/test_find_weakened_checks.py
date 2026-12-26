@@ -327,6 +327,7 @@ def test_workflow_edits_are_flagged_but_action_version_bumps_are_not() -> None:
         "pytest.ini",
         ".pre-commit-config.yaml",
         "scripts/check_bm25_floor.py",
+        "src/groundkit/ruff.toml",
     ],
 )
 def test_edits_to_other_check_configuration_are_flagged(path: str) -> None:

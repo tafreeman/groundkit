@@ -295,7 +295,7 @@ def _config_findings(before: Mapping[str, str], after: Mapping[str, str]) -> Ite
             # A pinned action moving to a new version is routine and has its own review.
             if _without_action_versions(old) != _without_action_versions(new):
                 yield f"Workflow {_change(old, new)}: `{path}`"
-        elif path in CHECK_CONFIG and old != new:
+        elif _is_check_config(path) and old != new:
             yield f"Check configuration {_change(old, new)}: `{path}`"
 
 
@@ -318,11 +318,19 @@ def _git(*args: str) -> str:
     ).stdout
 
 
+def _is_check_config(path: str) -> bool:
+    folder, _, name = path.rpartition("/")
+    # Ruff reads the config file nearest to the code, so one in a subfolder counts too.
+    return path in CHECK_CONFIG or (
+        folder != "" and name in {".ruff.toml", "pyproject.toml", "ruff.toml"}
+    )
+
+
 def _is_relevant(path: str) -> bool:
     return (
         path.endswith(".py")
         or path in {"pyproject.toml", BM25_FLOOR}
-        or path in CHECK_CONFIG
+        or _is_check_config(path)
         or path.startswith(WORKFLOW_DIRS)
     )
 
