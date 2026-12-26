@@ -2,7 +2,7 @@
 
 What groundkit does not do, does only partly, or does with a known defect. This
 file describes the `main` branch. The latest PyPI release is 0.2.2
-(2026-12-21). An entry says so when it applies to one release only, and says
+(2026-12-26). An entry says so when it applies to one release only, and says
 "by design" when the limit is a decision rather than a bug.
 
 ## Read this first
@@ -17,7 +17,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   does not re-chunk one.** Delete the collection and re-ingest.
 - **The service has no authentication and no write operations.** The
   `127.0.0.1` bind is its only access control.
-- **Redaction covers cloud chat only.** A cloud embedding provider sees your
+- **Redaction covers chat prompts only.** A cloud embedding provider sees your
   document and query text in the clear.
 - **The faithfulness judge is advisory and uncalibrated.**
 
@@ -194,7 +194,11 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 - **A filtered dense search costs O(corpus).** Metadata is one JSON blob, not
   columns, and the store keeps caller-controlled values out of LanceDB
   `WHERE` predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole
-  table and filters in Python. Unfiltered search stays a top-k vector query.
+  table and filters in Python.
+- **An unfiltered dense search also scores every vector.** groundkit builds no
+  approximate nearest-neighbour index, so LanceDB scans the whole table for each
+  dense or hybrid query. From a clone, `scripts/check_dense_index.py` reports this
+  for a collection.
 - **BM25 rebuilds in memory when a retriever opens**, an O(corpus) startup
   cost accepted under ADR-0002's revisit trigger.
 - **An unselective BM25 query still scores most of the corpus.** `BM25Index.search`
@@ -328,13 +332,16 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 
 ## LLM features (`grk answer`, rewrite, judge)
 
-- **Redaction runs on cloud chat egress only.** `build_chat` wraps every
-  `openai_compatible` chat provider in `RedactingChat`, with no operator opt-out
-  and a fresh `Redactor` per call (a long-lived one could expand a token from one
+- **Redaction runs only on chat prompts that leave the machine.** `build_chat`
+  wraps every `openai_compatible` chat provider, and every Ollama one that is not
+  on loopback (ADR-0028), in `RedactingChat`, with no operator opt-out and a
+  fresh `Redactor` per call (a long-lived one could expand a token from one
   request into a value from another). The default patterns match structural
   values only: emails, E.164/US phone shapes, IPv4 addresses, long secret-shaped
   tokens. **No person-name pattern ships**, because name detection by regex is
-  unreliable; only configured patterns redact names.
+  unreliable; only configured patterns redact names. You can configure patterns
+  only from Python (`build_chat(..., redaction=...)`), because `grk` has no flag
+  for it.
   - The **embedding** boundary is not redacted, by design (ADR-0017 decision 5):
     redaction tokens depend on encounter order, a vector over redacted text stops
     describing the stored chunk, and `CollectionManifest` records nothing about

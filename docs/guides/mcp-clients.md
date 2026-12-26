@@ -33,13 +33,19 @@ client at it, because the server never creates one:
 grk ingest ./docs --index-dir "$PWD/.groundkit"
 ```
 
-The absolute `--index-dir` avoids a defect in 0.2.1, where the default relative
-path crashes every command after the first. 0.2.2 fixes it.
-This command writes a collection named `default` under `.groundkit/`, and every
-request below uses that name when it does not specify one. If you want dense or hybrid
-retrieval to be available to the client, follow the
-[Quickstart](../getting-started/quickstart.md), because the embedding vectors must
-exist from the first ingest.
+The client configuration below needs the same absolute `--index-dir`. This command
+writes a collection named `default` under `.groundkit/`, and every request below uses
+that name when it does not specify one.
+
+By default the server answers BM25 searches only, and it refuses a request for another
+mode or for reranking. For dense or hybrid search, do both of these steps:
+
+1. Ingest with `--dense` from the first ingest, as the
+   [Quickstart](../getting-started/quickstart.md) shows.
+2. Add `--dense` to the `serve-mcp` or `serve` arguments, with the same `--embed-*`
+   flags you used for the ingest.
+
+For reranking, install the `rerank` extra and add `--rerank`.
 
 ## Claude Desktop
 

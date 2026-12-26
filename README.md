@@ -10,13 +10,15 @@ the exact character range the text came from, so you can check it.
      policy exists to prevent, so nothing here is a literal — every badge below
      resolves against a live endpoint (GitHub Actions, PyPI, shields' license
      lookup), never a hard-coded version, package-index string, or license name.
-     Apply the same rule to any badge added later. -->
+     Apply the same rule to any badge added later.
+     Links are absolute because PyPI shows this file too and does not resolve
+     relative links. -->
 
 [![ci](https://github.com/tafreeman/groundkit/actions/workflows/ci.yml/badge.svg)](https://github.com/tafreeman/groundkit/actions/workflows/ci.yml)
 [![docs](https://github.com/tafreeman/groundkit/actions/workflows/docs.yml/badge.svg)](https://tafreeman.github.io/groundkit/)
 [![PyPI](https://img.shields.io/pypi/v/groundkit)](https://pypi.org/project/groundkit/)
 [![Python versions](https://img.shields.io/pypi/pyversions/groundkit)](https://pypi.org/project/groundkit/)
-[![License](https://img.shields.io/github/license/tafreeman/groundkit)](LICENSE)
+[![License](https://img.shields.io/github/license/tafreeman/groundkit)](https://github.com/tafreeman/groundkit/blob/main/LICENSE)
 
 **Full documentation:** <https://tafreeman.github.io/groundkit/>
 
@@ -85,14 +87,12 @@ read PDF or HTML files from disk.
 
 ### 1. Install
 
-You need Python 3.11 (3.11.5 or later), 3.12 or 3.13.
+You need Python 3.11.5 or later. CI tests 3.11, 3.12 and 3.13. Release 0.2.2
+also installs on 3.11.0 to 3.11.4, but `main` does not.
 
 ```bash
 python -m pip install groundkit
 ```
-
-The examples below pass an absolute `--index-dir`. In 0.2.1, leaving it at the
-default crashes every command after the first; 0.2.2 fixes that.
 
 To work on groundkit itself, clone it and use [uv](https://docs.astral.sh/uv/)
 (a Python package manager). Then put `uv run` in front of each `grk` command.
@@ -109,11 +109,12 @@ Run these in an empty folder. No model server or credentials are needed.
 
 ```bash
 python -c "from pathlib import Path; Path('notes.md').write_text('GroundKit citation offsets identify exact source spans.', encoding='utf-8')"
-grk ingest notes.md --index-dir "$PWD/.groundkit"
-grk search "citation offsets" --index-dir "$PWD/.groundkit" --json > results.json
+grk ingest notes.md
+grk search "citation offsets" --json > results.json
 ```
 
-`grk ingest` splits `notes.md` into chunks and saves them under `.groundkit/`.
+`grk ingest` splits `notes.md` into chunks and saves them under `.groundkit/`
+in the current folder. Pass `--index-dir` to keep the index somewhere else.
 `grk search` returns the matching chunks. With `--json` you get the full
 response, including each result's `content` and `citation`. Without it you get
 a short text listing.
@@ -166,7 +167,7 @@ because it builds its own index from the test documents.
 ### Choosing a search mode
 
 `grk search` uses `bm25` unless you ask for another mode. This is on purpose
-([ADR-0007](docs/adr/ADR-0007-default-retrieval-mode.md)).
+([ADR-0007](https://github.com/tafreeman/groundkit/blob/main/docs/adr/ADR-0007-default-retrieval-mode.md)).
 
 - **`bm25`** needs nothing else running. If no chunk shares a word with your
   query, it returns nothing. That "nothing found" answer is useful.
@@ -178,11 +179,12 @@ because it builds its own index from the test documents.
 Use `hybrid` if you have an embedding model and can accept an answer to every
 question. Stay on `bm25` if "nothing found" must be a possible answer.
 
-This README does not list scores. To see them, run the eval from a clone with
-Ollama running:
+This README does not list scores. To see them, run the eval with
+[Ollama](https://ollama.com) running and the model pulled:
 
 ```bash
-uv run grk eval --dense --embed-model nomic-embed-text
+ollama pull nomic-embed-text
+grk eval --dense --embed-model nomic-embed-text
 ```
 
 ### Dense and hybrid search: start a fresh collection
@@ -193,7 +195,7 @@ collection, because ingest skips unchanged files before it embeds them.
 Running `grk ingest --dense` on it later reports `0 vectors written`, and a
 hybrid search fails with an error saying the collection has no
 embedding-identity manifest
-([ADR-0008](docs/adr/ADR-0008-dense-search-requires-a-dense-collection.md)).
+([ADR-0008](https://github.com/tafreeman/groundkit/blob/main/docs/adr/ADR-0008-dense-search-requires-a-dense-collection.md)).
 
 Do this instead. It needs the `dense` extra and [Ollama](https://ollama.com):
 
@@ -231,13 +233,16 @@ claude mcp add groundkit --scope project -- \
 
 `--base-dir` is required. It is the folder every citation must sit inside when
 `fetch_chunk` re-checks it. The MCP server offers four read-only tools:
-`search`, `fetch_chunk`, `list_collections` and `index_status`. The
-[MCP clients guide](docs/guides/mcp-clients.md) has the Claude Desktop setup.
+`search`, `fetch_chunk`, `list_collections` and `index_status`. Add `--dense`
+to let clients ask for dense or hybrid search, and `--rerank` to let them ask
+for reranking. Without those flags the server refuses such a request. The
+[MCP clients guide](https://github.com/tafreeman/groundkit/blob/main/docs/guides/mcp-clients.md)
+has the Claude Desktop setup.
 
 ### REST API
 
 `grk serve` offers the same four operations as HTTP endpoints, plus MCP over
-HTTP at `/mcp`:
+HTTP at `/mcp`. It takes the same `--dense` and `--rerank` flags.
 
 | Method and path | Operation |
 |---|---|
@@ -251,19 +256,21 @@ It also has `GET /healthz` and `GET /readyz` health checks, added in 0.2.2.
 The server has **no authentication**. It binds to `127.0.0.1` by default and
 refuses any other address unless you pass `--allow-remote-access`. Anyone who
 can reach the port can read your indexed text and file paths. See
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](https://github.com/tafreeman/groundkit/blob/main/SECURITY.md).
 
 ### Eval harness
 
 ```bash
-uv run grk eval
+grk eval
 ```
 
-Run this from a clone. It scores BM25 search against the test documents in
-`evals/corpus/` and the known answers in `evals/judgments.jsonl`, and writes a
-report to `evals/results/latest.json`. It works offline, with no credentials.
-Scores include recall@k, MRR and nDCG@k (standard measures of how well a
-ranked list puts the right answers near the top).
+This scores BM25 search against a small set of test documents with known
+answers, and writes a report to `evals/results/latest.json` in the current
+folder. It works offline, with no credentials. The test set comes with the
+package from 0.2.2 on. In a clone, the command reads `evals/corpus/` and
+`evals/judgments.jsonl` instead. Scores include recall@k, MRR and nDCG@k
+(standard measures of how well a ranked list puts the right answers near the
+top).
 
 Optional flags add more stages to the same report, each compared with BM25:
 `--dense` (dense and hybrid), `--rerank` (cross-encoder rerank), and
@@ -278,7 +285,7 @@ Two library modules extend the harness:
 - `groundkit.evals.significance` gives a confidence interval for the
   difference between two runs.
 
-See the [eval guide](docs/guides/evals.md).
+See the [eval guide](https://github.com/tafreeman/groundkit/blob/main/docs/guides/evals.md).
 
 ## Optional extras
 
@@ -287,8 +294,8 @@ server and the REST API. Add extras only for what you need:
 
 | Extra | Adds | Needed for |
 |---|---|---|
-| `dense` | LanceDB | `--dense`, `--mode dense`, `--mode hybrid` |
-| `rerank` | sentence-transformers (and torch, a multi-gigabyte install) | `grk eval --rerank`, `grk serve --rerank` |
+| `dense` | LanceDB | `--dense` on `ingest`, `serve` and `serve-mcp`; `--mode dense` and `--mode hybrid` |
+| `rerank` | sentence-transformers (and torch, a multi-gigabyte install) | `--rerank` on `eval`, `serve` and `serve-mcp` |
 | `html` | beautifulsoup4 | Ingesting web pages that return HTML, and re-checking HTML citations |
 | `pdf` | pypdf | Re-checking PDF citations (PDF ingest is not built yet) |
 | `otel` | OpenTelemetry SDK and exporters | Sending traces to a collector |
@@ -300,32 +307,42 @@ python -m pip install "groundkit[dense,html]"   # in a clone: uv sync --extra de
 ## How it fits with other tools
 
 - **Embedding models:** a local [Ollama](https://ollama.com) server by default
-  (`http://127.0.0.1:11434`, model `nomic-embed-text`). Any OpenAI-compatible
-  endpoint is an opt-in alternative (`--embed-provider openai_compatible`).
+  (`http://127.0.0.1:11434`, model `nomic-embed-text`).
 - **Chat models** (for `grk answer` and answer evals): Ollama by default
-  (`llama3.2:3b`), or an OpenAI-compatible endpoint with its API key in the
-  `GROUNDKIT_OPENAI_API_KEY` environment variable.
+  (`llama3.2:3b`).
+- **Cloud models:** an OpenAI-compatible endpoint is the opt-in alternative for
+  both. Pass `--embed-provider openai_compatible` with `--embed-base-url`, or
+  `--chat-provider openai_compatible` with `--chat-base-url`. Leave `/v1` off
+  the URL, and put the API key in the `GROUNDKIT_OPENAI_API_KEY` environment
+  variable. groundkit refuses such an endpoint on `localhost` or a private
+  address.
 - **AI assistants:** Claude Desktop and Claude Code, over MCP.
-- **Deployment:** a Dockerfile, Docker Compose (with an OpenTelemetry
-  collector and Jaeger), Kubernetes manifests and a Terraform module for AWS,
-  all in [`infra/`](infra/README.md). No prebuilt image is published.
-- **Related projects:** groundkit may use
-  [executionkit](https://github.com/tafreeman/executionkit) for LLM calls and
-  can be tested by [agentic-evalkit](https://github.com/tafreeman/agentic-evalkit)
-  over HTTP or MCP. It does not import the internals of either.
+- **Deployment:** a Dockerfile, Docker Compose (with an OpenTelemetry collector
+  and Jaeger), Kubernetes manifests and a Terraform module for AWS, all in
+  [`infra/`](https://github.com/tafreeman/groundkit/blob/main/infra/README.md).
+  No prebuilt image is published.
+- **Related projects:**
+  [agentic-evalkit](https://github.com/tafreeman/agentic-evalkit) can test
+  groundkit's search over HTTP or MCP. groundkit does not import it, and it does
+  not use [executionkit](https://github.com/tafreeman/executionkit) for its LLM
+  calls.
 
 ### Where your text can leave your machine
 
 With the defaults, nothing leaves your machine. If you choose a cloud chat
-provider, groundkit always runs a redaction pass on what it sends, and you
-cannot turn that off. If you choose a cloud **embedding** provider, your full
-document text and every query go to that provider with **no** redaction. Read
-[the LLM boundary](docs/architecture/llm-boundary.md) before you do that.
+provider, or an Ollama chat server on another machine, groundkit always runs a
+redaction pass on what it sends, and you cannot turn that off. The pass
+replaces patterns such as email addresses and phone numbers. It does not find
+names. If you choose a cloud **embedding** provider, or an Ollama embedding
+server on another machine, your full document text and every query go to it
+with **no** redaction. Read
+[the LLM boundary](https://github.com/tafreeman/groundkit/blob/main/docs/architecture/llm-boundary.md)
+before you do that.
 
 ## Limitations
 
 The main ones are below. The full, current list is in
-[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
+[KNOWN_LIMITATIONS.md](https://github.com/tafreeman/groundkit/blob/main/KNOWN_LIMITATIONS.md).
 
 - `grk ingest` does not read `.pdf` or `.html` files from disk yet.
 - Hybrid search cannot answer "nothing found".
@@ -335,15 +352,15 @@ The main ones are below. The full, current list is in
 - The server has no authentication and no write operations.
 - `search` results are not re-checked against the source. Use `fetch_chunk`
   or `verify_citation`.
-- Rerank is available in `grk eval` and `grk serve`, not in `grk search`.
+- Rerank is available in `grk eval` and the server, not in `grk search`.
 - The `--judge` check is advisory only. It has not been compared with human
   ratings.
 
 ## Project status
 
-- Latest release: **0.2.2** (2026-12-21). Changes since then are on `main` and
-  listed under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
-- All seven planned build phases are done. See [SPEC.md](SPEC.md) section 9.
+- Latest release: **0.2.2** (2026-12-26). Changes since then are on `main` and
+  listed under "Unreleased" in [CHANGELOG.md](https://github.com/tafreeman/groundkit/blob/main/CHANGELOG.md).
+- All seven planned build phases are done. See [SPEC.md](https://github.com/tafreeman/groundkit/blob/main/SPEC.md) section 9.
 - CI runs lint, type checks, tests on Python 3.11 to 3.13, a strict docs build
   and dependency audits. The CI badge above shows the current result.
 
@@ -358,7 +375,7 @@ uv run pytest --cov && uv run coverage report
 
 CI requires at least 94% test coverage for the whole package and at least 80%
 for the core files listed in `pyproject.toml` under
-`[tool.groundkit.coverage]`. See [CONTRIBUTING.md](CONTRIBUTING.md).
+`[tool.groundkit.coverage]`. See [CONTRIBUTING.md](https://github.com/tafreeman/groundkit/blob/main/CONTRIBUTING.md).
 
 To build the docs site:
 
@@ -375,12 +392,12 @@ separate virtual environments.
 
 - [Docs site](https://tafreeman.github.io/groundkit/): installation,
   quickstart, guides and API reference
-- [Retrieval modes guide](docs/guides/retrieval-modes.md)
-- [MCP clients guide](docs/guides/mcp-clients.md)
-- [Deployment guide](docs/guides/deployment.md)
-- [Architecture decision records (ADRs)](docs/adr/index.md)
-- [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), [SECURITY.md](SECURITY.md),
-  [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md)
+- [Retrieval modes guide](https://github.com/tafreeman/groundkit/blob/main/docs/guides/retrieval-modes.md)
+- [MCP clients guide](https://github.com/tafreeman/groundkit/blob/main/docs/guides/mcp-clients.md)
+- [Deployment guide](https://github.com/tafreeman/groundkit/blob/main/docs/guides/deployment.md)
+- [Architecture decision records (ADRs)](https://github.com/tafreeman/groundkit/blob/main/docs/adr/index.md)
+- [KNOWN_LIMITATIONS.md](https://github.com/tafreeman/groundkit/blob/main/KNOWN_LIMITATIONS.md), [SECURITY.md](https://github.com/tafreeman/groundkit/blob/main/SECURITY.md),
+  [CHANGELOG.md](https://github.com/tafreeman/groundkit/blob/main/CHANGELOG.md), [SPEC.md](https://github.com/tafreeman/groundkit/blob/main/SPEC.md)
 
 ## Background
 
@@ -388,9 +405,9 @@ groundkit replaces the document-search library inside
 [agentic-runtime-platform](https://github.com/tafreeman/agentic-runtime-platform).
 It became its own project to add a saved index, folder-scale ingest, quality
 evals, a server and deployment files.
-[ADR-0001](docs/adr/ADR-0001-promote-vs-rewrite.md) records what was kept and
+[ADR-0001](https://github.com/tafreeman/groundkit/blob/main/docs/adr/ADR-0001-promote-vs-rewrite.md) records what was kept and
 what was rewritten.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/tafreeman/groundkit/blob/main/LICENSE).

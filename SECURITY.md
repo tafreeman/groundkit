@@ -15,7 +15,7 @@ on this repository. Please do not open public issues for security reports.
 ## Version scope
 
 This page describes the `main` branch, not necessarily what `pip install
-groundkit` installs. The published PyPI release is v0.2.2 (2026-12-21). Inbound
+groundkit` installs. The published PyPI release is v0.2.2 (2026-12-26). Inbound
 DNS-rebinding protection (`Host` validation, ADR-0024) shipped in v0.2.0; the
 v0.1.0 wheel does not have it. See the `[0.2.2]`, `[0.2.1]` and `[0.2.0]` sections of
 [CHANGELOG.md](https://github.com/tafreeman/groundkit/blob/main/CHANGELOG.md)
@@ -203,9 +203,11 @@ guards against a future httpx default change and an injected client that sets it
 ## LLM boundary
 
 Redaction at the LLM boundary (structural patterns by default, names only through
-configured patterns) runs on every cloud **chat** call: `build_chat` wraps it in
-`RedactingChat`, with no operator opt-out. Local mode sends nothing anywhere. It
-deliberately does not run on the cloud **embedding** boundary (ADR-0017
-decision 5). Redaction is pattern-based, covers one boundary, and does not
-guarantee removal of all sensitive content even there. The full inventory is in
+configured patterns) runs on every **chat** call that leaves the machine:
+`build_chat` wraps cloud providers, and an Ollama server that is not on loopback
+(ADR-0028), in `RedactingChat`, with no operator opt-out. Local mode sends
+nothing anywhere. Redaction deliberately does not run on the cloud **embedding**
+boundary (ADR-0017 decision 5). Redaction is pattern-based, covers one boundary,
+and does not guarantee removal of all sensitive content even there. The full
+inventory is in
 [the LLM boundary doc](https://tafreeman.github.io/groundkit/architecture/llm-boundary/).

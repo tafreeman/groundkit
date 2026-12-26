@@ -160,7 +160,6 @@ Then, over an SSM session, put documents in `/srv/groundkit/corpus` and run:
 
 ```bash
 sudo groundkit-ingest          # written by the bootstrap script
-sudo systemctl restart groundkit
 ```
 
 `groundkit-ingest` is rendered with the **same** embedding arguments as the
@@ -174,11 +173,11 @@ refused ([ADR-0008](../../../docs/adr/ADR-0008-dense-search-requires-a-dense-col
 with an error naming an index inconsistency rather than the ingest that caused
 it.
 
-The restart is not optional and the reason is a real property of the software: a
-`Retriever` is a snapshot of the store as of `open()` and never refreshes, so a
-process that was serving before the ingest returns zero results for everything
-the ingest added. It fails closed on modified or deleted content and silently
-short on new content — the silent half is why this line is here.
+You do not need to restart the service afterwards. It checks the collection's
+stored generation on every request and rebuilds its retriever when an ingest has
+moved it
+([ADR-0013](../../../docs/adr/ADR-0013-collection-runtime-persisted-staleness-marker.md)),
+so the next search sees the new documents.
 
 An **empty** index also serves happily: `list_collections` returns `[]` rather
 than an error, so a freshly provisioned volume looks healthy and answers

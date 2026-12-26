@@ -35,10 +35,10 @@ exporters:
       # publish no host port. A local stack that required certificate material
       # would be a stack nobody runs.
       insecure: true
-  # Kept in the pipeline deliberately. Before the instrumentation change lands
-  # this is the cheapest way to answer "did anything arrive at all?" — a
-  # `docker compose logs otel-collector` shows received spans without the Jaeger
-  # UI being involved, which separates a receive problem from an export one.
+  # Kept in the pipeline deliberately. This is the cheapest way to answer "did
+  # anything arrive at all?" — a `docker compose logs otel-collector` shows
+  # received spans without the Jaeger UI being involved, which
+  # separates a receive problem from an export one.
   debug:
     verbosity: normal
 

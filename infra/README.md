@@ -113,9 +113,7 @@ kubectl -n groundkit delete job/groundkit-ingest --ignore-not-found
 kubectl apply -k infra/k8s/ingest
 kubectl -n groundkit wait --for=condition=complete job/groundkit-ingest --timeout=10m
 
-# Scaling back up is also the retriever reopen: a Retriever is a snapshot as of
-# open() and never refreshes, so a pod that had been serving would return zero
-# results for everything the ingest just added.
+# The new pod opens the index fresh and serves what the ingest added.
 kubectl -n groundkit scale deploy/groundkit --replicas=1
 kubectl -n groundkit port-forward svc/groundkit 8765:8765
 ```
@@ -175,7 +173,9 @@ process importing groundkit as a library and never calling it is not.
 groundkit itself makes no outbound connection except to the embedding endpoint
 you configure. The stack needs a network exactly twice, both one-off:
 
-1. pulling the four images (see the pin table below);
+1. pulling the Ollama, collector and Jaeger images, and building
+   `groundkit:local`, which pulls its two base images (see the pin table below)
+   and installs Python packages from PyPI;
 2. pulling the embedding model into the `ollama-models` volume — the
    `setup` profile does this, and a pre-seeded volume replaces it.
 
@@ -208,7 +208,7 @@ that date here.
 
 SPEC.md §1.4 requires each IaC path be "verified to work, with the verification
 date recorded." SPEC.md §2 forbids publishing a date that was not earned by a
-run. Both hold here, so some rows are empty.
+run. Both hold here, so a date below always means that someone ran the check.
 
 **No container runtime, no cluster and no cloud account were available on the
 machine this tree was written on** — the Docker CLI was present but its daemon
@@ -238,12 +238,16 @@ that job exists rather than being a formality.
 | terraform | `plan` / `apply` against a real account | **passed 2026-08-16** — real AWS account, `us-east-1`, single-node personal sandbox; see the note below for exact scope |
 
 What the passing rows do **not** cover, so a full column of green is not read as
-more than it is: no manifest has reached a cluster, and `terraform validate`
-makes no API call — a missing IAM permission, an instance type unavailable in
-the region, or an AMI filter matching nothing are all invisible to it. The
-`plan` / `apply` row below is the exception: it is the one row that did make
-real API calls, in one specific region and account, and its own scope note
-says exactly what that does and does not settle.
+more than it is: `kubectl kustomize` contacts no cluster, and `terraform
+validate` makes no API call — a missing IAM permission, an instance type
+unavailable in the region, or an AMI filter matching nothing are all invisible
+to it. Two rows are the exceptions: the k8s `apply -k` row reached one
+single-node cluster, and the terraform `plan` / `apply` row made real API calls
+in one region and account. The scope notes below say exactly what each settles.
+
+The Kubernetes probes changed after these runs. They now call `GET /healthz` and
+`GET /readyz` instead of `GET /v1/collections`, and no row here covers the new
+probes on a cluster.
 
 **Scope of the 2026-08-16 Kubernetes run, and why "single-node" is written into
 the row rather than left to be inferred.** This file already warned that the
@@ -316,13 +320,11 @@ variables set. Observed in Jaeger: `groundkit.ingest.index_directory` and
 `groundkit.retrieve.search`, the latter carrying `collection`, `retrieval.mode`,
 `retrieval.stage`, `top_k`, `result_count` and `duration_ms` — and a sweep of
 the raw trace payload for the search's own query string, the corpus path, and
-the document's text found none of them. Three things that run did **not** do,
-each of which is why a separate row above is still unfilled:
+the document's text found none of them. Two things that run did **not** do:
 
 - It did not bring the `groundkit` service up under compose or reach it through
-  the host-loopback publish, so the `up`, ingest, a real search over the
-  loopback publish row is untouched — and neither is the LAN bind check, which
-  is the actual security claim (ADR-0021 decision 1).
+  the host-loopback publish. The separate `up` row and loopback-only row above
+  cover those.
 - It ran BM25-only, so no embedding-identity attributes were exercised.
 
 **Scope of the 2026-08-16 `synthesize` span verification** (the row added
@@ -346,7 +348,7 @@ Three caveats, so the row is not read as more than it is:
   for this run.
 - The run used `--chat-model qwen3:1.7b`. The first attempts used a larger
   local model and **timed out against `ChatConfig.timeout_seconds`' 60-second
-  default**, which there is no CLI flag to raise.
+  default**. `--chat-timeout-seconds` now raises that limit.
 - Those timeouts did produce a useful negative result worth keeping: the
   **error-path** span carried `otel.status_code=ERROR` and
   `groundkit.failure_kind=ChatError` and still leaked nothing — the allowlist

@@ -28,7 +28,7 @@ output "security_group_id" {
 }
 
 output "iam_role_arn" {
-  description = "Instance role. Its only attached policy is AmazonSSMManagedInstanceCore."
+  description = "Instance role. It carries AmazonSSMManagedInstanceCore, plus AmazonEC2ContainerRegistryReadOnly when container_image is a private ECR reference."
   value       = aws_iam_role.this.arn
 }
 

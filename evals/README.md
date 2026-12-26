@@ -1,7 +1,7 @@
 # Golden eval corpus — authoring guide
 
-The retrieval eval harness (SPEC.md §6, Phase 2) scores BM25 (and later,
-hybrid) retrieval against a committed golden corpus: documents plus labeled
+The retrieval eval harness (SPEC.md §6, Phase 2) scores BM25 (and, with
+`--dense` or `--rerank`, dense, hybrid and reranked) retrieval against a committed golden corpus: documents plus labeled
 query -> relevant-chunk judgments. This file is the authoring contract. The
 schema below is derived from `src/groundkit/evals/corpus.py`'s Pydantic
 models (`GoldSpan`, `Judgment`) — read that module first if a rule here
