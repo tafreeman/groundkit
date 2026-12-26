@@ -54,7 +54,7 @@ named defect gets a fix and a regression test in the phase that ports it.
 
 ## 3. Repo identity & conventions
 
-- Python 3.11+; `pyproject.toml` single config source; `uv` for env/lock.
+- Python 3.11.5+; `pyproject.toml` single config source; `uv` for env/lock.
 - Gates: `ruff check`, `ruff format --check`, `mypy --strict`, pytest; ruff
   line-length 100; CI additionally runs pip-audit and gitleaks. No CI job that
   is the sole proof of a backend may be `continue-on-error`.

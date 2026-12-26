@@ -85,7 +85,7 @@ read PDF or HTML files from disk.
 
 ### 1. Install
 
-You need Python 3.11, 3.12 or 3.13.
+You need Python 3.11 (3.11.5 or later), 3.12 or 3.13.
 
 ```bash
 python -m pip install groundkit

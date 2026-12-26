@@ -4,7 +4,7 @@ This page gets groundkit onto your machine and tells you which optional pieces y
 need. The base installation does not require any accounts, API keys or
 other running services.
 
-groundkit targets Python 3.11+ and uses [uv](https://docs.astral.sh/uv/), a Python
+groundkit targets Python 3.11.5+ and uses [uv](https://docs.astral.sh/uv/), a Python
 package and environment manager, to create environments and lock dependencies.
 
 ## From PyPI
