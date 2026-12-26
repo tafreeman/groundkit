@@ -86,17 +86,27 @@ def _settings(value: Any, path: tuple[str, ...] = ()) -> Iterator[Setting]:
             yield from _settings(child, (*path, key))
     elif isinstance(value, list):
         for child in value:
-            yield from _settings(child, path)
+            if isinstance(child, dict) and "module" in child:
+                yield from _override_settings(child, path)
+            else:
+                yield from _settings(child, path)
     else:
         yield path, value
+
+
+def _override_settings(override: Mapping[str, Any], path: tuple[str, ...]) -> Iterator[Setting]:
+    """Put the module in each setting's path, so a setting that moves shows."""
+    modules = override["module"]
+    settings = {key: value for key, value in override.items() if key != "module"}
+    for module in [modules] if isinstance(modules, str) else modules:
+        yield from _settings(settings, (*path, module))
 
 
 def _project_findings(before: str, after: str) -> Iterator[str]:
     old = [item for item in _settings(tomllib.loads(before)) if item[0][0] == "tool"]
     new = [item for item in _settings(tomllib.loads(after)) if item[0][0] == "tool"]
     yield from _lowered([(path, value) for path, value in old if _is_floor(path, value)], dict(new))
-    # Any new entry in a mypy override counts, because adding a module to its
-    # `module` list widens the override without touching the relaxed setting.
+    # Any new entry in a mypy override counts, whether the setting or the module is new.
     for path, value in (Counter(new) - Counter(old)).elements():
         if path[1] in TOOLS and _adds_exemption(path, value):
             yield f"Exemption added in pyproject.toml: `{_name(path)}` gains `{value}`"
@@ -180,7 +190,8 @@ def _markers(path: str, text: str) -> Iterator[tuple[str, str, str, int]]:
 
     The identity decides whether a marker is new. A comment is its own identity,
     so editing or moving the code it sits on does not count as a new exemption. A
-    skip is identified by its condition, so widening the condition does count.
+    skip is identified by its condition and by whether it covers a test, a class or
+    the module, so widening either one does count.
     """
     if not path.endswith(".py"):
         return
@@ -192,16 +203,31 @@ def _markers(path: str, text: str) -> Iterator[tuple[str, str, str, int]]:
         return
     lines = text.splitlines()
     calls = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    scopes = _wide_scopes(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in SKIP_NAMES:
             owner = node.value
             name = owner.attr if isinstance(owner, ast.Attribute) else getattr(owner, "id", "")
             if name in SKIP_OWNERS:
                 line = lines[node.lineno - 1].strip()
-                yield "Test skip added", _skip_identity(node, calls), line, node.lineno
+                identity = f"{scopes.get(id(node), 'test')} {_skip_identity(node, calls)}"
+                yield "Test skip added", identity, line, node.lineno
     for token in tokens:
         if token.type == tokenize.COMMENT and _EXEMPT_COMMENT.search(token.string):
             yield "Exemption added", token.string, token.line.strip(), token.start[0]
+
+
+def _wide_scopes(tree: ast.Module) -> dict[int, str]:
+    """Map nodes in class decorators and class or module assignments to that scope."""
+    scopes: dict[int, str] = {}
+    for owner in ast.walk(tree):
+        if isinstance(owner, ast.ClassDef | ast.Module):
+            marked: list[ast.AST] = [n for n in owner.body if isinstance(n, ast.Assign)]
+            if isinstance(owner, ast.ClassDef):
+                marked += owner.decorator_list
+            scope = "class" if isinstance(owner, ast.ClassDef) else "module"
+            scopes.update((id(node), scope) for mark in marked for node in ast.walk(mark))
+    return scopes
 
 
 def _skip_identity(marker: ast.Attribute, calls: Mapping[int, ast.Call]) -> str:

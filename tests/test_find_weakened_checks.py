@@ -87,6 +87,14 @@ def test_lowered_or_removed_floors_are_flagged(before: str, after: str, flagged:
             '[[tool.mypy.overrides]]\nmodule = ["a.*", "b.*"]\nignore_missing_imports = true',
             True,
         ),
+        # The setting moves to another module while every value in the file stays.
+        (
+            '[[tool.mypy.overrides]]\nmodule = "a.*"\nignore_missing_imports = true\n'
+            '[[tool.mypy.overrides]]\nmodule = "b.*"\nignore_missing_imports = false',
+            '[[tool.mypy.overrides]]\nmodule = "a.*"\nignore_missing_imports = false\n'
+            '[[tool.mypy.overrides]]\nmodule = "b.*"\nignore_missing_imports = true',
+            True,
+        ),
         (
             '[tool.pytest.ini_options]\naddopts = "--strict-markers"',
             '[tool.pytest.ini_options]\naddopts = "--strict-markers --ignore=tests/unit"',
@@ -191,6 +199,18 @@ def test_a_broader_condition_on_an_existing_skip_is_flagged() -> None:
     reworded = {"tests/test_a.py": source.format(condition="1 > 2", reason="b")}
     assert len(checks.find_weakenings(before, broader)) == 1
     assert checks.find_weakenings(before, reworded) == []
+
+
+def test_moving_an_existing_skip_to_the_whole_module_is_flagged() -> None:
+    skip = "pytest.mark.skipif(True, reason='x')"
+    tests = "def test_b() -> None: ...\n"
+    before = {"tests/test_a.py": f"import pytest\n@{skip}\ndef test_a() -> None: ...\n{tests}"}
+    after = {
+        "tests/test_a.py": f"import pytest\npytestmark = {skip}\ndef test_a() -> None: ...\n{tests}"
+    }
+    assert any(
+        finding.startswith("Test skip added") for finding in checks.find_weakenings(before, after)
+    )
 
 
 @pytest.mark.parametrize(
