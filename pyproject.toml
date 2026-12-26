@@ -137,6 +137,7 @@ dev = [
   "opentelemetry-exporter-otlp-proto-grpc>=1.27,<2",
   "pypdf>=7.2,<8",
   "beautifulsoup4>=4.12,<5",
+  "hypothesis>=6,<7",
 ]
 # Docs site (Phase 7). A separate group, not part of `dev`: the docs build is
 # its own CI job and its own gate, and every other job — lint, typecheck, the
