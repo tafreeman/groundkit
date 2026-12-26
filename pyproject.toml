@@ -195,6 +195,22 @@ explicit_package_bases = true
 testpaths = ["tests"]
 addopts = "-q"
 
+[tool.mutmut]
+source_paths = ["src"]
+only_mutate = ["src/groundkit/index/bm25.py"]
+# test_bm25_postings.py reads the golden corpus.
+also_copy = ["evals"]
+pytest_add_cli_args_test_selection = [
+  "tests/test_bm25.py",
+  "tests/test_bm25_postings.py",
+  "tests/test_search_properties.py",
+]
+
+# Percentage of mutants the tests must catch in each module. Only raise these;
+# the monthly job opens an issue with the new value when a module beats its floor.
+[tool.mutation-floors]
+"groundkit.index.bm25" = 87.6
+
 # Two coverage gates run in CI, neither able to hide the other: whole-package
 # (this table, fail_under below) and the SPEC.md §8 core subset
 # ([tool.groundkit.coverage] below, enforced by a separate `coverage report
