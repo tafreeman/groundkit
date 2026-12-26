@@ -29,6 +29,7 @@ import ast
 import importlib
 import json
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -160,11 +161,12 @@ def _lazy_modules(package: str, name: str) -> list[str]:
     return [lazy[name]] if name in lazy else []
 
 
-def _lazy_attribute_reads(tree: ast.AST, bound: dict[str, str]) -> list[tuple[int, str]]:
+def _lazy_attribute_reads(tree: ast.AST, bound: dict[str, set[str]]) -> list[tuple[int, str]]:
     """(line, module) for lazy exports read as attributes, ``providers.OllamaChat``.
 
-    ``bound`` maps each name an import binds to the dotted path it stands for.
-    Scope and rebinding are ignored, which can only refuse more, never less.
+    ``bound`` maps each name to every dotted path an import in the file binds it
+    to. Scope is not tracked, so a read counts if any of those paths is lazy:
+    reusing an alias can only refuse more, never less.
     """
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -177,8 +179,9 @@ def _lazy_attribute_reads(tree: ast.AST, bound: dict[str, str]) -> list[tuple[in
             value = value.value
         if not isinstance(value, ast.Name) or value.id not in bound:
             continue
-        package = ".".join([bound[value.id], *parts[:-1]])
-        found.extend((node.lineno, m) for m in _lazy_modules(package, parts[-1]))
+        for path in sorted(bound[value.id]):
+            package = ".".join([path, *parts[:-1]])
+            found.extend((node.lineno, m) for m in _lazy_modules(package, parts[-1]))
     return found
 
 
@@ -186,13 +189,13 @@ def _imported_modules(rel: str, tree: ast.AST) -> list[tuple[int, str]]:
     """(line, absolute dotted module) for every groundkit import in the tree."""
     package = _importer_package(rel)
     found: list[tuple[int, str]] = []
-    bound: dict[str, str] = {}
+    bound: defaultdict[str, set[str]] = defaultdict(set)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend((node.lineno, a.name) for a in node.names)
             for a in node.names:
                 top = a.name.split(".")[0]
-                bound[a.asname or top] = a.name if a.asname else top
+                bound[a.asname or top].add(a.name if a.asname else top)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 if package is None:
@@ -209,7 +212,8 @@ def _imported_modules(rel: str, tree: ast.AST) -> list[tuple[int, str]]:
             found.append((node.lineno, base))
             found.extend((node.lineno, f"{base}.{a.name}") for a in node.names if a.name != "*")
             found.extend((node.lineno, m) for a in node.names for m in _lazy_modules(base, a.name))
-            bound.update({a.asname or a.name: f"{base}.{a.name}" for a in node.names})
+            for a in node.names:
+                bound[a.asname or a.name].add(f"{base}.{a.name}")
     found.extend(_lazy_attribute_reads(tree, bound))
     return [(ln, m) for ln, m in found if m == _PACKAGE or m.startswith(f"{_PACKAGE}.")]
 
@@ -342,3 +346,22 @@ def test_every_lazy_export_is_counted_as_its_defining_module(name: str) -> None:
 @pytest.mark.parametrize("spelling", [s for s in _LAZY_SPELLINGS if not s.endswith("*")])
 def test_eager_protocol_stays_allowed(spelling: str, rel: str, layer: str) -> None:
     assert _probe(rel, layer, spelling.format(name="ChatProtocol")) == []
+
+
+_LAZY_IMPORT = "def f():\n    import groundkit.providers as p\n    p.OllamaChat\n"
+_OTHER_IMPORT = "def g():\n    import pathlib as p\n    p.Path\n"
+_OTHER_FROM_IMPORT = "def g():\n    from os import path as p\n    p.sep\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _LAZY_IMPORT + _OTHER_IMPORT,
+        _OTHER_IMPORT + _LAZY_IMPORT,
+        _LAZY_IMPORT + _OTHER_FROM_IMPORT,
+        _OTHER_FROM_IMPORT + _LAZY_IMPORT,
+    ],
+)
+def test_a_reused_alias_does_not_hide_a_lazy_read(source: str) -> None:
+    found = _probe(*_PROBES[0], source)
+    assert any("src/groundkit/providers/llm.py" in v for v in found), found
