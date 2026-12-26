@@ -11,6 +11,19 @@ it scored.
 
 ## [Unreleased]
 
+### Changed
+
+- The minimum Python is now 3.11.5, up from 3.11.0. The fixed releases of
+  soupsieve, which the `html` extra installs through beautifulsoup4, need it;
+  on 3.11.0 to 3.11.4 the newest installable soupsieve still has three known
+  denial-of-service advisories.
+
+### Security
+
+- The lock file moves transformers (the `rerank` extra) to 5.27.1 for
+  GHSA-p9cj-vqc4-6qf6 and drops soupsieve 2.10 for GHSA-mmhr-3c5m-f64f,
+  GHSA-7g44-g9rc-x53w and GHSA-6655-6qjp-jx7x.
+
 ## [0.2.2] - 2026-12-21
 
 ### Added

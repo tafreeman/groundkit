@@ -7,7 +7,7 @@ enforces, so you do not learn them by breaking a gate.
 
 ## Setup
 
-You need Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+You need Python 3.11.5+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --group dev
