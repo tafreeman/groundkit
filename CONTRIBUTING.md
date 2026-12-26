@@ -199,6 +199,11 @@ ci(secrets): allowlist the planted test sentinels via .gitleaks.toml
 SPEC.md §8 asks for small changesets: each PR ends with CI green and any docs it
 touches updated in the same change. Branch off `main` and open a PR back to it.
 
+Add a line that starts with `Weakened check:` and states the reason when the
+change lowers a floor, skips a test, adds an exemption such as `# noqa`, or edits
+a workflow or other check configuration. `weakened-checks.yml` finds these pull
+requests and applies the `weakens-check` label.
+
 ### What `main` enforces
 
 A repository ruleset enforces these rules:
