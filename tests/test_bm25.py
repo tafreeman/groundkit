@@ -266,6 +266,13 @@ class TestBM25ReferenceValues:
 
         _assert_reference_scores(index.search(_REFERENCE_QUERY))
 
+    def test_a_term_the_chunk_lacks_does_not_hide_the_terms_after_it(self) -> None:
+        """``short`` holds only the second word of the reversed query."""
+        index = BM25Index()
+        index.index_chunks(_reference_chunks())
+
+        _assert_reference_scores(index.search(" ".join(reversed(_REFERENCE_QUERY.split()))))
+
     def test_from_store_defaults_match_hand_worked_values(self, tmp_path: Path) -> None:
         """``from_store`` declares its own ``k1``/``b`` defaults."""
 
@@ -318,6 +325,23 @@ class TestBM25FromStore:
             original_results, rebuilt_results, strict=True
         ):
             assert rebuilt_score == pytest.approx(original_score)
+
+    def test_from_store_scores_with_the_parameters_it_is_given(self, tmp_path: Path) -> None:
+        async def _search() -> list[tuple[Chunk, float]]:
+            store = await SQLiteMetadataStore.open(tmp_path, "col")
+            try:
+                await store.upsert_document(source="doc.md", document_id="doc-1", content_hash="h1")
+                await store.add_chunks(_reference_chunks(), source="doc.md")
+                rebuilt = await BM25Index.from_store(store, k1=0.5, b=0.25)
+                return rebuilt.search(_REFERENCE_QUERY)
+            finally:
+                await store.close()
+
+        direct = BM25Index(k1=0.5, b=0.25)
+        direct.index_chunks(_reference_chunks())
+        expected = [score for _, score in direct.search(_REFERENCE_QUERY)]
+
+        assert [score for _, score in asyncio.run(_search())] == pytest.approx(expected)
 
     def test_from_store_empty_store_returns_empty_index(self, tmp_path: Path) -> None:
         async def _rebuild() -> BM25Index:
