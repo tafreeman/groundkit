@@ -55,11 +55,16 @@ it scored.
   memory. groundkit has no PDF loader yet, so the rest applies only to PDFs
   ingested through your own loader: a citation into one ingested with an older
   pypdf no longer verifies, because the stored extractor version differs.
-  Re-ingesting skips a document whose extracted text is unchanged, so ingest it
-  into a new collection instead.
+  Re-ingest the source to record the new one.
 
 ### Fixed
 
+- Re-ingesting after an extractor upgrade (`pypdf`, `beautifulsoup4`) now
+  refreshes the stored extractor identity. A document whose extracted text was
+  unchanged used to be skipped, so citations into it never verified again. The
+  first re-ingest after this change rewrites each `extracted` document once
+  (re-embedding it on a dense collection), including any that were already
+  current. `text` and URL `snapshot` documents are not affected (ADR-0009).
 - The outbound endpoint guard now refuses IPv6 site-local addresses
   (`fec0::/10`). RFC 3879 deprecated the range, but networks still route it,
   and `ipaddress` counts it neither private nor reserved, so a provider URL or

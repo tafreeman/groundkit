@@ -47,8 +47,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   - Fix: delete `<collection>.sqlite3` and `<collection>.lance`, then re-ingest
     with `--dense`.
 - **A change to chunker behaviour does not re-chunk an existing collection.**
-  The skip key covers document content, the chunker's class name and the
-  chunking configuration (ADR-0009), not a chunker revision. After a fix inside
+  The skip key covers document content, the chunker's class name, the chunking
+  configuration and any extractor identity (ADR-0009), not a chunker revision. After a fix inside
   `RecursiveChunker` with the same class and config, unchanged documents are
   skipped and keep their old chunk boundaries (and old vectors on a dense
   collection). Stored chunks stay valid, offset-verified substrings. Upgrades

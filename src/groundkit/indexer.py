@@ -4,9 +4,10 @@ This is the wiring ARP never had (ADR-0001 gap #1: a persistence-capable
 store existed but no entry point used it). The :class:`Indexer` connects the
 loader/chunker to the metadata store and skips sources whose processing
 fingerprint is unchanged (ADR-0002 incremental re-index) — content *plus*
-the chunker and chunking configuration that decide what rows the content
-becomes, so a settings change re-indexes instead of hash-matching its way
-into a collection of stale chunks (see :func:`_processing_fingerprint`).
+the chunker, chunking configuration and extractor identity that decide what
+rows the content becomes, so a settings change or extractor upgrade
+re-indexes instead of hash-matching its way into a collection of stale rows
+(see :func:`_processing_fingerprint`).
 
 Phase 3 Wave B adds an optional dense write path: constructed with an
 embedder *and* a vector store, the same pipeline also embeds every changed
@@ -103,8 +104,8 @@ class IndexReport(BaseModel):
         files_seen: Files considered (matched a supported extension).
         documents_indexed: Documents newly written or replaced.
         documents_skipped: Documents skipped because their processing
-            fingerprint — content, chunker, and chunking configuration —
-            was unchanged since the last run.
+            fingerprint — content, chunker, chunking configuration, and
+            extractor identity — was unchanged since the last run.
         chunks_written: Total chunks persisted this run.
         documents_pruned: Stored documents deleted because their source no
             longer has anything to index. Two distinct cases feed this
@@ -994,7 +995,7 @@ def _aggregate(outcomes: list[_SourceOutcome]) -> _SourceOutcome:
 def _processing_fingerprint(
     document: Document, chunker: ChunkerProtocol, chunking_config: ChunkingConfig | None
 ) -> str:
-    """SHA-256 over every input that decides a document's stored chunks.
+    """SHA-256 over every input that decides a document's stored rows.
 
     The incremental re-index skip key, and deliberately *not* a hash of the
     content alone. Content-only, the skip answered "have these bytes
@@ -1007,7 +1008,7 @@ def _processing_fingerprint(
     exists to keep out. It is also the dense path's re-embed gate, so those
     stale chunks kept their stale vectors too.
 
-    Three inputs, all of them things the indexer can actually see:
+    The inputs, all of them things the indexer can actually see:
 
     - the document content;
     - the chunking configuration, normalized through ``ChunkingConfig()``
@@ -1018,7 +1019,12 @@ def _processing_fingerprint(
     - the chunker's type name, because swapping the chunker changes the
       output as surely as changing its settings does. Type name rather than
       anything richer: ``ChunkerProtocol`` exposes no identity, and a name
-      is the strongest signal available without widening that seam.
+      is the strongest signal available without widening that seam;
+    - the extractor identity, for ``extracted`` documents. An upgrade can
+      leave the text identical, and a skip would then keep the old identity
+      stored, which ``resolve_citation`` refuses (ADR-0016 decision 2).
+      Documents with no extractor add nothing, so their digests are the same
+      as before this input existed and they are not re-embedded.
 
     The consequence on an existing collection is one full re-index the
     first time this runs — the stored hashes were computed the old way, so
@@ -1034,16 +1040,19 @@ def _processing_fingerprint(
             ``None`` to accept the chunker's defaults.
 
     Returns:
-        Hex-encoded SHA-256 digest over all three, domain-separated by NULs
+        Hex-encoded SHA-256 digest over them, domain-separated by NULs
         so no concatenation of one field can impersonate another.
     """
     config = chunking_config if chunking_config is not None else ChunkingConfig()
-    hasher = hashlib.sha256()
-    for part in (
+    parts = [
         document.content.encode(),
         type(chunker).__qualname__.encode(),
         config.model_dump_json().encode(),
-    ):
+    ]
+    if document.extractor is not None:
+        parts.append(document.extractor.encode())
+    hasher = hashlib.sha256()
+    for part in parts:
         hasher.update(part)
         hasher.update(b"\0")
     return hasher.hexdigest()
