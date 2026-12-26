@@ -356,8 +356,8 @@ uv run mypy
 uv run pytest --cov && uv run coverage report
 ```
 
-CI requires at least 80% test coverage twice: once for the whole package and
-once for the core files listed in `pyproject.toml` under
+CI requires at least 94% test coverage for the whole package and at least 80%
+for the core files listed in `pyproject.toml` under
 `[tool.groundkit.coverage]`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 To build the docs site:

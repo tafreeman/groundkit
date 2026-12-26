@@ -116,7 +116,7 @@ uv run mypy
 uv run pytest --cov && uv run coverage report
 ```
 
-CI enforces the 80% coverage floor twice, once on the whole package and once on the
+CI enforces two coverage floors, 94% on the whole package and 80% on the
 SPEC.md §8 core subset, so a well-covered peripheral module cannot offset an
 under-tested core one. The core subset is defined by the list in the
 `[tool.groundkit.coverage]` table of `pyproject.toml`. See [CONTRIBUTING.md](https://github.com/tafreeman/groundkit/blob/main/CONTRIBUTING.md)
