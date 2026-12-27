@@ -306,6 +306,7 @@ class Synthesizer:
                         failure_kind=type(exc).__name__,
                         chat_provider=self._chat.provider,
                         chat_model=self._chat.model_name,
+                        operation="chat",
                     )
                 )
                 raise
@@ -315,6 +316,7 @@ class Synthesizer:
                     duration_ms=(time.perf_counter() - started) * 1000,
                     chat_provider=self._chat.provider,
                     chat_model=self._chat.model_name,
+                    operation="chat",
                 )
             )
             return synthesized

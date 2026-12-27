@@ -328,6 +328,7 @@ class TestRetrieveSpan:
         assert "bm25" in values  # retrieval_mode and stage, both "bm25" here
         assert response.total_results in values  # result_count
         assert "default" in values  # collection
+        assert span.attributes["gen_ai.operation.name"] == "retrieval"
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
 
     def test_search_failure_records_typed_failure_code_and_no_query_leak(
@@ -345,7 +346,8 @@ class TestRetrieveSpan:
         asyncio.run(run())
         [span] = fake_tracer.spans
         assert span.name == "groundkit.retrieve.search"
-        assert "RetrievalError" in _values(span)
+        assert span.attributes["gen_ai.operation.name"] == "retrieval"
+        assert span.attributes["error.type"] == "RetrievalError"
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
 
 
@@ -366,6 +368,7 @@ class TestSynthesizeSpan:
         [span] = fake_tracer.spans
         assert span.name == "groundkit.synthesize.synthesize"
         assert 1 in _values(span)  # result_count == len(results)
+        assert span.attributes["gen_ai.operation.name"] == "chat"
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
 
     def test_synthesize_failure_records_typed_failure_code_and_no_query_leak(
@@ -380,7 +383,8 @@ class TestSynthesizeSpan:
         asyncio.run(run())
         [span] = fake_tracer.spans
         assert span.name == "groundkit.synthesize.synthesize"
-        assert "ChatError" in _values(span)
+        assert span.attributes["gen_ai.operation.name"] == "chat"
+        assert span.attributes["error.type"] == "ChatError"
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
 
     def test_synthesize_never_attaches_retrieved_content_or_completion_text(

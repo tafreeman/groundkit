@@ -134,6 +134,12 @@ names and a typed failure code, but never query text, chunk content, citation sp
 absolute source paths or metadata-filter values. That rule is stricter than the one for
 logs, because a span attribute exists to leave the process.
 
+Search and synthesis spans also carry the standard OpenTelemetry GenAI names, such as
+`gen_ai.operation.name` and `gen_ai.request.model`, so tracing tools can recognize
+them. They follow
+[version 0.1.0 of the conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/v0.1.0),
+which can still change. The `groundkit.*` names stay next to them.
+
 ## Kubernetes
 
 The Deployment runs one replica with `strategy: Recreate`, and the storage model forces

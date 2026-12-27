@@ -11,6 +11,12 @@ it scored.
 
 ## [Unreleased]
 
+### Added
+
+- Search and synthesis spans carry the standard OpenTelemetry GenAI attributes,
+  such as `gen_ai.operation.name` and `gen_ai.request.model`, next to the
+  `groundkit.*` ones. A failed span also sets `error.type` (ADR-0022).
+
 ### Changed
 
 - The minimum Python is now 3.11.5, up from 3.11.0. The fixed releases of
