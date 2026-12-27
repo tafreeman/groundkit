@@ -4,7 +4,7 @@
 #     kubectl -n groundkit delete job/groundkit-ingest --ignore-not-found
 #     kubectl apply -k infra/k8s/ingest
 #     kubectl -n groundkit wait --for=condition=complete job/groundkit-ingest --timeout=10m
-#     kubectl -n groundkit scale deploy/groundkit --replicas=1   # reopen the retriever
+#     kubectl -n groundkit scale deploy/groundkit --replicas=1   # serve again
 #
 # The delete is part of the sequence, not a cleanup step. A Job's pod template
 # is immutable, so `apply` over an existing one is accepted and creates no pod;
@@ -16,11 +16,9 @@
 #
 # Both scale steps are load-bearing. The PVC is ReadWriteOnce, so on a
 # multi-node cluster this Job cannot attach a volume the running Deployment
-# holds — it stalls on a multi-attach error rather than failing. And scaling
-# back up is not merely restoring service: a `Retriever` is a snapshot of the
-# store as of `open()` and never refreshes, so a pod that was serving before
-# this Job ran would return zero results for everything the Job added. The
-# restart IS the reopen.
+# holds — it stalls on a multi-attach error rather than failing. Scaling back up
+# restores service. The new pod opens the index fresh; a pod that kept running
+# would notice the ingest on its own (ADR-0013).
 #
 # Out of the kustomize base for a concrete reason rather than for tidiness: a
 # Job's pod template is immutable, so `kubectl apply -k` would succeed the first

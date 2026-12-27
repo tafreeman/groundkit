@@ -8,19 +8,14 @@
 # ADR-0021 decision 1 moves it out of the process. Ollama and the collector
 # publish nothing at all — they are reachable only from this stack's network.
 #
-# READ THIS BEFORE LOOKING FOR TRACES: the collector and Jaeger are wired and
-# running, and Phase 6's second change (see docs/specs/phase-6-iac-observability.md
-# §3) has landed the instrumentation — telemetry.py, spans on ingest, retrieve
-# and synthesize, the JSON log formatter. What has NOT happened is a real run
-# of this stack: no `docker compose up` has been executed against it here, so
-# no groundkit span has actually been observed in Jaeger yet (infra/README.md's
-# verification table is the record of what has). The collector→Jaeger leg can
-# still be proved on its own with a synthetic OTLP payload; §6.2 of the phase
-# spec has the procedure.
+# Traces: groundkit emits spans on ingest, retrieve and synthesize, and the
+# collector forwards them to Jaeger. This was run on 2026-08-16 (the verification
+# table in infra/README.md has the exact scope), so an empty Jaeger UI is a fault
+# to investigate. To test the collector→Jaeger leg on its own, send a synthetic
+# OTLP payload; §6.2 of docs/specs/phase-6-iac-observability.md has the procedure.
 #
-# Image tags are pinned. None was pulled while this file was written — no
-# container runtime was available — so CI resolves each one with
-# `docker manifest inspect` rather than leaving the pins as an untested claim.
+# Image tags are pinned, and CI resolves each one with
+# `docker buildx imagetools inspect`.
 
 name: groundkit
 

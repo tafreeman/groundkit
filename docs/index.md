@@ -100,7 +100,7 @@ corrupts it without any visible error.
 You will not find a recall or nDCG figure written into this site. A number appears
 in a doc only when a generated eval artifact or a live badge produced it (SPEC.md
 §2). The [eval harness guide](guides/evals.md) shows how to generate the report
-yourself, offline, from a clean clone.
+yourself, offline.
 
 ## Provenance
 

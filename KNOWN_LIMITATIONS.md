@@ -2,13 +2,13 @@
 
 What groundkit does not do, does only partly, or does with a known defect. This
 file describes the `main` branch. The latest PyPI release is 0.2.2
-(2026-12-21). An entry says so when it applies to one release only, and says
+(2026-12-26). An entry says so when it applies to one release only, and says
 "by design" when the limit is a decision rather than a bug.
 
 ## Read this first
 
 - **`grk ingest` cannot read local `.pdf` or `.html` files.** It reads `.md`,
-  `.markdown` and `.txt`, and `http(s)` URLs.
+  `.markdown` and `.txt` files and `http(s)` URLs.
 - **`search` does not re-check its results against their sources.**
   `fetch_chunk` and `verify_citation` are the steps that check.
 - **Hybrid search cannot return "nothing found",** and dense search does not as
@@ -17,7 +17,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   does not re-chunk one.** Delete the collection and re-ingest.
 - **The service has no authentication and no write operations.** The
   `127.0.0.1` bind is its only access control.
-- **Redaction covers cloud chat only.** A cloud embedding provider sees your
+- **Redaction covers chat prompts only.** A cloud embedding provider sees your
   document and query text in the clear.
 - **The faithfulness judge is advisory and uncalibrated.**
 
@@ -61,7 +61,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   stamp (0 if it predates the stamp) and does not repair it.
 - **Cross-store writes are not atomic.** SQLite and the vector store share no
   transaction. The write order is chunk, embed, write the manifest (once), add
-  the new vectors, delete the previous document's vectors, commit SQLite last.
+  the new vectors, delete the previous document's vectors, commit SQLite last, so
   SQLite is never ahead of the vector store, and a document never has zero
   vectors mid-write.
   - A vector store *behind* SQLite is silent: the indexer skips the document as
@@ -69,8 +69,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   - A crash can leave vectors under a document ID SQLite never recorded. These
     orphans are loud: `Retriever.search` raises `RetrievalError` for any query
     that ranks one, not only queries about that document. Prune sweeps iterate
-    SQLite, so they cannot reach them. Recovery is deleting and rebuilding the
-    collection. Closing the gap needs a two-phase commit that
+    SQLite, so they cannot reach the orphans, and recovery is deleting and
+    rebuilding the collection. Closing the gap needs a two-phase commit that
     `MetadataStoreProtocol` does not expose.
   - The indexer logs a mismatch between vectors deleted and chunks deleted as a
     warning rather than raising it, because a BM25-to-dense upgrade legitimately
@@ -83,7 +83,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   (`DEFAULT_MAX_BYTES`); nothing caps file count or total bytes for a directory
   run.
 - **groundkit does not strip a UTF-8 BOM.** The first chunk, and citations resolved from
-  it, contain U+FEFF. Offsets stay correct. Cosmetic.
+  it, contain U+FEFF. This is cosmetic, because offsets stay correct.
 - **The chunker silently overwrites a `source` key in `Document.metadata`.**
   It writes `document.source` over it, by design, so a read-back-and-
   re-ingest round trip does not error. A caller who stores their own `source`
@@ -152,7 +152,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   restore from the `.sqlite3` alone cannot verify a `snapshot` citation.
 - **On Windows the snapshot symlink guard is a no-op.** `O_NOFOLLOW` does not
   exist there, so `utils/path_safety.py` uses `0` and nothing follows or refuses
-  a symlinked snapshot path. Both regression tests skip on win32. CI runs Linux.
+  a symlinked snapshot path. Both regression tests skip on win32, and CI runs Linux.
 - **An `extracted` citation resolves only if its recorded extractor is installed.**
   A build with neither the `pdf` nor the `html` extra refuses every `extracted`
   citation, failing closed (ADR-0016 decision 2). `snapshot` citations resolve
@@ -194,7 +194,11 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 - **A filtered dense search costs O(corpus).** Metadata is one JSON blob, not
   columns, and the store keeps caller-controlled values out of LanceDB
   `WHERE` predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole
-  table and filters in Python. Unfiltered search stays a top-k vector query.
+  table and filters in Python.
+- **An unfiltered dense search also scores every vector.** groundkit builds no
+  approximate nearest-neighbour index, so LanceDB scans the whole table for each
+  dense or hybrid query. From a clone, `scripts/check_dense_index.py` reports this
+  for a collection.
 - **BM25 rebuilds in memory when a retriever opens**, an O(corpus) startup
   cost accepted under ADR-0002's revisit trigger.
 - **An unselective BM25 query still scores most of the corpus.** `BM25Index.search`
@@ -234,7 +238,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   depth-10 fused list can rank first at depth 50. The response metadata records
   the input depth.
 - **The two vector stores diverge on zero-magnitude vectors.** LanceDB cosine
-  search omits them; `InMemoryVectorStore` returns them at score 0.0. Real
+  search omits them, while `InMemoryVectorStore` returns them at score 0.0. Real
   embedding models do not emit them.
 - **Two byte-identical chunks tie in insertion order.** BM25 breaks ties by
   `content_hash`, which identical chunks share, and no content-derived key can
@@ -255,7 +259,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   that, and groundkit deliberately does not add one, because the expected text is always
   available to compare byte for byte.
 - **A verified citation checks the passage against its source.** It does not
-  check that the passage supports an AI's answer. The advisory judge (see
+  check that the passage supports an AI's answer, and the advisory judge (see
   "LLM features") is the only check on that.
 
 ## Service and network exposure
@@ -328,13 +332,16 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 
 ## LLM features (`grk answer`, rewrite, judge)
 
-- **Redaction runs on cloud chat egress only.** `build_chat` wraps every
-  `openai_compatible` chat provider in `RedactingChat`, with no operator opt-out
-  and a fresh `Redactor` per call (a long-lived one could expand a token from one
+- **Redaction runs only on chat prompts that leave the machine.** `build_chat`
+  wraps every `openai_compatible` chat provider, and every Ollama one that is not
+  on loopback (ADR-0028), in `RedactingChat`, with no operator opt-out and a
+  fresh `Redactor` per call (a long-lived one could expand a token from one
   request into a value from another). The default patterns match structural
   values only: emails, E.164/US phone shapes, IPv4 addresses, long secret-shaped
   tokens. **No person-name pattern ships**, because name detection by regex is
-  unreliable; only configured patterns redact names.
+  unreliable; only configured patterns redact names. You can configure patterns
+  only from Python (`build_chat(..., redaction=...)`), because `grk` has no flag
+  for it.
   - The **embedding** boundary is not redacted, by design (ADR-0017 decision 5):
     redaction tokens depend on encounter order, a vector over redacted text stops
     describing the stored chunk, and `CollectionManifest` records nothing about

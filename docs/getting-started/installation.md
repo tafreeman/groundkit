@@ -4,8 +4,9 @@ This page gets groundkit onto your machine and tells you which optional pieces y
 need. The base installation does not require any accounts, API keys or
 other running services.
 
-groundkit targets Python 3.11.5+ and uses [uv](https://docs.astral.sh/uv/), a Python
-package and environment manager, to create environments and lock dependencies.
+You need Python 3.11.5 or later. Release 0.2.2 also installs on 3.11.0 to 3.11.4, but
+`main` does not. Development uses [uv](https://docs.astral.sh/uv/), a Python package and
+environment manager, to create environments and lock dependencies.
 
 ## From PyPI
 
@@ -13,17 +14,17 @@ package and environment manager, to create environments and lock dependencies.
 pip install groundkit
 ```
 
-The base installation gives you BM25 keyword retrieval, a persisted index that
-survives restarts, citation-resolving search and the `grk` command-line interface. It
-installs `pydantic`, `httpx`, `fastapi`, `uvicorn`, `mcp` (the SDK for the Model
-Context Protocol, see [MCP clients](../guides/mcp-clients.md)) and `opentelemetry-api`,
-which provides tracing hooks that stay inactive until you configure a destination.
-The base installation needs no credentials.
+The base installation gives you BM25 keyword retrieval, a persisted index that survives
+restarts, citation-resolving search, the REST and MCP servers, the eval harness and the
+`grk` command-line interface. It installs `pydantic`, `httpx`, `fastapi`, `uvicorn`,
+`mcp` (the SDK for the Model Context Protocol, see
+[MCP clients](../guides/mcp-clients.md)) and `opentelemetry-api`, which provides tracing
+hooks that stay inactive until you configure a destination.
 
 ## From a clone
 
-Use a clone to develop against groundkit (see
-[Development install](#development-install)).
+Use a clone if you want to change groundkit itself, and see
+[Development install](#development-install) for the checks to run on your changes.
 
 ```bash
 git clone https://github.com/tafreeman/groundkit
@@ -31,8 +32,10 @@ cd groundkit
 uv sync
 ```
 
-After `uv sync` finishes, you have the same base installation plus the eval
-harness (see [Eval harness](../guides/evals.md)).
+After `uv sync` finishes, you have the base installation plus the `dev` group, which uv
+installs by default. That group holds the test and lint tools and the packages behind
+the `dense`, `otel`, `pdf` and `html` extras. Put `uv run` in front of each `grk`
+command.
 
 ## Extras
 
@@ -100,12 +103,15 @@ ollama pull nomic-embed-text
 groundkit connects to `http://127.0.0.1:11434` unless you configure a different
 address, and nothing leaves your machine on this path.
 
-You can opt into an OpenAI-compatible endpoint as an alternative. Before you enable
-it, read [The LLM boundary](../architecture/llm-boundary.md), because your full
-document text and every query are sent to that endpoint. The redaction pass
-(`providers/redaction.py`) only covers chat egress. The embedding boundary
-deliberately has no redaction, which is a recorded deviation
-([ADR-0017](../adr/ADR-0017-chat-seam-and-redaction-boundary.md) decision 5).
+You can opt into an OpenAI-compatible endpoint as an alternative, with
+`--embed-provider openai_compatible`, `--embed-base-url` (without the `/v1` part) and
+the API key in `GROUNDKIT_OPENAI_API_KEY`. groundkit refuses such an endpoint on
+`localhost` or a private address. Before you enable it, read
+[The LLM boundary](../architecture/llm-boundary.md), because your full document text and every
+query are sent to that endpoint. The redaction pass (`providers/redaction.py`) only
+covers chat prompts. The embedding boundary deliberately has no redaction, which is a
+recorded deviation ([ADR-0017](../adr/ADR-0017-chat-seam-and-redaction-boundary.md)
+decision 5).
 
 ## Development install
 

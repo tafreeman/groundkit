@@ -220,7 +220,7 @@ groundkit runs an MCP server that exposes four read-only tools:
 
 Once you point an MCP-capable assistant such as Claude Desktop or Claude Code at a
 running server, it can search your indexed documents during a conversation and
-receive grounded, citation-bearing passages. You do not have to paste text into the
+receive grounded, citation-bearing passages, so you do not have to paste text into the
 chat. See [MCP clients](guides/mcp-clients.md) to connect one.
 
 ## Local-first: no cloud credentials required
@@ -242,7 +242,8 @@ what is not closed even then. Read it before you point anything at a cloud endpo
 
 ## Deterministic core, LLM at the boundary
 
-This is the organizing principle behind most other decisions.
+This is the principle behind most other decisions in the project, because it decides
+which parts can be tested exhaustively.
 
 Most of what groundkit does, including reading files, chunking, scoring BM25,
 computing embedding distances, fusing rankings and re-verifying a citation, is

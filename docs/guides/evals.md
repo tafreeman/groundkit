@@ -19,8 +19,13 @@ clone. It builds a temporary index over the committed golden corpus, scores it w
 same deterministic BM25 path that `grk search` uses and writes a full report to
 `evals/results/latest.json`.
 
-That path is gitignored. Reports are regenerated rather than committed, because a
-report stored in git only records a number that was true once (SPEC.md §2). Two
+The commands on this page run from a clone, so drop `uv run` if you installed with
+`pip install groundkit`.
+From 0.2.2 on, the package includes the golden corpus and judgments, and `grk eval` uses
+them when the current directory has no `evals/corpus` and `evals/judgments.jsonl`.
+
+In the repository, `evals/results/` is gitignored. Reports are regenerated rather than
+committed, because a report stored in git only records a number that was true once (SPEC.md §2). Two
 directories, `evals/perf/` and `evals/beir/`, do hold committed artifacts as a narrow
 exception, because each is dated evidence for one argument: a performance baseline that
 a refactor is judged against, and one external-benchmark validation run. No number from
@@ -186,9 +191,11 @@ uv run grk eval --synthesis --judge --chat-model <chat-model>
 
 ## The gated workflows
 
-An offline CI job runs on every change and uses only what is already on the CI machine.
-Two code paths cannot be verified that way, so each of them has a **gated** workflow,
-which runs weekly and on an opt-in pull request label because of what it costs:
+Offline CI jobs run on every change and use only what is already on the CI machine. One
+of them, `bm25-floor.yml`, scores BM25 on the golden corpus and fails if a metric drops
+below its floor in `evals/bm25-floor.json`. Two code paths cannot be verified that way,
+so each of them has a **gated** workflow, which runs weekly and on an opt-in pull
+request label because of what it costs:
 
 | Workflow | Proves | Why it is separate |
 |---|---|---|

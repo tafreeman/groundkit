@@ -16,10 +16,12 @@ of the code, and it says so wherever that behaviour differs from the design inte
 
 !!! note "The redaction pass runs on exactly one boundary"
 
-    `groundkit.providers.redaction` is wired into **cloud chat egress**: `build_chat`
-    wraps every `openai_compatible` chat provider in `RedactingChat`, with no operator
-    opt-out (ADR-0017). The **embedding** boundary is deliberately *not* redacted, a
-    recorded SPEC §2 deviation (ADR-0017 decision 5; reasons in section 2 below).
+    `groundkit.providers.redaction` is wired into **chat prompts that leave the
+    machine**: `build_chat` wraps every `openai_compatible` chat provider, and every
+    Ollama chat provider that is not on loopback, in `RedactingChat`, with no operator
+    opt-out (ADR-0017, ADR-0028). The **embedding** boundary is deliberately *not*
+    redacted, a recorded SPEC §2 deviation (ADR-0017 decision 5; reasons in section 2
+    below).
 
 ## The short version
 
@@ -28,9 +30,9 @@ Ollama endpoint, so nothing leaves the machine.
 
 - Set `EmbeddingConfig.provider` to `openai_compatible` and **your full document text and
   every query go to that endpoint verbatim, unredacted**.
-- Set `ChatConfig.provider` to `openai_compatible` and the prompt text `grk answer` sends
-  goes through the pattern-based redaction pass first. That is a narrower promise than it
-  sounds; its limits are below.
+- Set `ChatConfig.provider` to `openai_compatible`, or point the Ollama chat provider at
+  another machine, and the prompt text `grk answer` sends goes through the pattern-based
+  redaction pass first. That is a narrower promise than it sounds; its limits are below.
 
 ## Egress inventory
 
@@ -42,7 +44,7 @@ path where the process reaches out to an address you gave it (URL ingestion, row
 | 1 | `OllamaEmbedder` | Chunk text at ingest; query text at search | **On**, loopback only | No. At the default loopback `base_url` it does not leave the machine |
 | 2 | `OpenAICompatibleEmbedder` | Chunk text at ingest; query text at search | Off (opt-in) | **No. Deliberate deviation, ADR-0017 decision 5** |
 | 3 | `CrossEncoderReranker` model load | Model *name* only, to a model host | Off (`rerank` extra) | N/A, no content in the request |
-| 4 | `OllamaChat` (`grk answer`, `grk eval --synthesis`) | Query, retrieved chunk text, candidate answers: whatever the rewrite/synthesis/judge prompt carries | Off (opt-in commands), loopback only | No. At the default loopback `base_url` it does not leave the machine |
+| 4 | `OllamaChat` (`grk answer`, `grk eval --synthesis`) | Query, retrieved chunk text, candidate answers: whatever the rewrite/synthesis/judge prompt carries | Off (opt-in commands), loopback only | On loopback, no: the text does not leave the machine. At any other `base_url`, the same pattern pass as row 5 (ADR-0028) |
 | 5 | `OpenAICompatChat`, always inside `RedactingChat` | The same prompt text, after the pattern pass | Off (opt-in) | **Pattern-based**: structural values by default, person names only via configured patterns |
 | 6 | `UrlLoader` (`grk ingest <url>`, ADR-0016 Wave 4) | The URL itself (host, path, query string) to whatever endpoint it resolves to. Inbound fetch, not content egress: nothing from your existing corpus is sent | On whenever a URL is ingested (opt-in per invocation) | N/A, no content to redact; guarded by the SSRF checks in section 6 |
 
@@ -132,7 +134,9 @@ caused by the mitigation itself, and a regression test covers it.
 shapes, IPv4 addresses and long secret-shaped tokens. **Person names are redacted only via
 operator-configured patterns.** No default name regex ships, because detecting names with
 a regex is unreliable enough that shipping one as "redacts names" would be a false
-promise. If you configure none, assume names cross the wire.
+promise. You configure patterns in Python, by passing a `RedactionConfig` to
+`build_chat`. The `grk` commands have no flag for it, so with them, assume names cross
+the wire.
 
 ### 6. URL ingestion: an inbound fetch, guarded like the outbound ones
 
@@ -145,8 +149,8 @@ embedding path in row 2.
 - Every fetch is checked immediately before the request, not once at construction (DNS can
   change in between), via `ensure_safe_endpoint(..., allow_private_endpoint=False)`.
   Unlike `OllamaEmbedder`, `UrlLoader` has no private-endpoint exception.
-- Redirects are refused rather than followed.
-- A URL with userinfo (`user:pass@host`) is refused before the fetch.
+- Redirects are refused rather than followed, and a URL with userinfo
+  (`user:pass@host`) is refused before the fetch.
 - A URL whose query string has a credential-shaped parameter name (`token`, `key`,
   `secret`, `password` and the rest of `url_safety.CREDENTIAL_QUERY_PARAMS`) is refused,
   not redacted: `documents.source` is `TEXT UNIQUE NOT NULL`, and redacting the query
@@ -164,7 +168,7 @@ embedding-egress path and stated in [Security](../security.md).
 - **File ingestion never fetches.** `FileLoader.load` reads from disk inside an
   `allowed_base_dir` containment check and opens no socket.
 - **The index is local files.** SQLite metadata and the LanceDB table are written to
-  `index_dir`. The persistence layer opens no socket.
+  `index_dir`, and the persistence layer opens no socket.
 - **The retrieval path is pure.** BM25 scoring, RRF fusion and citation resolution are
   deterministic in-process code with no I/O beyond the store.
 - **Logging never carries content.** SPEC.md §3: document content and queries are never
@@ -179,13 +183,14 @@ The REST and MCP surfaces are read-only with no mutating operation on either tra
   index means no text leaves the machine, and you do not have to maintain that: it is what
   happens if you change nothing.
 - **Using a cloud embedding provider?** Assume the provider sees everything you index and
-  search for. Check `base_url` as carefully as you check `provider`.
-- **Air-gapped?** Everything works except the first cross-encoder model load. Pre-seed the
-  model cache and the `rerank` extra runs offline too.
+  search for, and check `base_url` as carefully as you check `provider`, because the URL
+  decides where the text goes.
+- **Air-gapped?** Everything works except the first cross-encoder model load, so pre-seed
+  the model cache and the `rerank` extra runs offline too.
 - **Using a cloud chat provider with `grk answer`?** The pattern pass covers structural
-  identifiers, not meaning. The provider still sees the substance of retrieved content,
-  your questions and, unless you configure name patterns, every person name in them.
-  Redaction narrows what crosses the boundary; it does not make cloud synthesis private.
+  identifiers, not meaning, so the provider still sees the substance of retrieved content,
+  your questions and every person name in them. Redaction narrows what crosses the
+  boundary; it does not make cloud synthesis private.
 - **Ingesting a URL?** The fetch is guarded (SSRF checks, refused redirects, refused
   userinfo and credential-shaped query parameters, a byte cap), but the credential check
   is a denylist, and DNS rebinding between the safety check and the connection is not

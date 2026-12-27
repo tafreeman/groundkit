@@ -1,21 +1,20 @@
 # Quickstart
 
 This page indexes a small document, searches it and checks a result against its
-source. It continues from
+source, without any credentials or a model server. It continues from
 [Installation](installation.md), so run the commands below in a new working
-directory. You do not need any credentials or a model server.
+directory.
 
 ```bash
 python -m pip install groundkit
 python -c "from pathlib import Path; Path('notes.md').write_text('GroundKit citation offsets identify exact source spans.', encoding='utf-8')"
-grk ingest notes.md --index-dir "$PWD/.groundkit"
-grk search "citation offsets" --index-dir "$PWD/.groundkit" --json > results.json
+grk ingest notes.md
+grk search "citation offsets" --json > results.json
 ```
 
-The absolute `--index-dir` matters only on version 0.2.1, where the default
-relative path crashes every command after the first. If you are working
-from a clone, run `uv sync` instead of installing from PyPI, and prefix each `grk`
-command with `uv run`.
+The index goes into `.groundkit/` in the current directory unless you pass
+`--index-dir`. If you are working from a clone, run `uv sync` instead of installing
+from PyPI, and prefix each `grk` command with `uv run`.
 
 ## What just happened
 
@@ -80,8 +79,8 @@ through the dev group. Then run:
 
 ```bash
 ollama pull nomic-embed-text
-uv run grk ingest ./docs --collection dense --dense
-uv run grk search "citation offsets" --collection dense --mode hybrid
+grk ingest notes.md --collection dense --dense
+grk search "citation offsets" --collection dense --mode hybrid
 ```
 
 If you run a `--dense` ingest over an existing BM25 collection, it backfills nothing
@@ -95,17 +94,17 @@ the mismatched search is a loud error instead of a quiet fallback.
 
 An evaluation (eval) harness is a fixed set of questions with known-correct answers
 that is scored automatically, and it is how you can tell whether a change made search
-better or only different. From a clone, run it with:
+better or only different. Run it with:
 
 ```bash
-uv run grk eval
+grk eval
 ```
 
-This command scores the committed golden corpus using the same deterministic BM25
-path that `grk search` uses, and it writes a full report to
-`evals/results/latest.json`. The run works offline without any credentials and is
-reproducible from a clean clone. See the
-[eval harness guide](../guides/evals.md).
+This command scores the golden corpus using the same deterministic BM25 path that
+`grk search` uses, and it writes a full report to `evals/results/latest.json` in the current
+directory. The run works offline without any credentials. The package includes the
+corpus from 0.2.2 on, and in a clone the command reads the copy under `evals/` instead.
+See the [eval harness guide](../guides/evals.md).
 
 ## Next
 

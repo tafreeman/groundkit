@@ -63,7 +63,8 @@ latency to every query, while BM25 requires neither.
 ## Building a dense collection
 
 A collection is a named, self-contained index, and the `--collection NAME` option
-lets you keep several of them side by side, each searched independently. **`--mode
+lets you keep several of them side by side, each searched independently. The commands
+below run from a clone. With a PyPI install, drop `uv run`. **`--mode
 hybrid` only works against a collection that was ingested with `--dense`, and you
 cannot upgrade a collection in place.**
 
@@ -82,10 +83,13 @@ vectors.
 Pass `--dense` from the first ingest instead:
 
 ```bash
-ollama pull nomic-embed-text                       # any embedding model works
+ollama pull nomic-embed-text                       # the default model
 uv run grk ingest ./docs --collection dense --dense
 uv run grk search "your query" --collection dense --mode hybrid
 ```
+
+To use another embedding model, pass `--embed-model` and `--embed-dimensions` on both
+the ingest and the search. A collection stays bound to the model it was built with.
 
 To convert an existing collection, you have to delete it and ingest the documents
 again. Remove both `.groundkit/<collection>.sqlite3` **and**
@@ -114,8 +118,8 @@ reranker reorders the best available upstream stage
 reranker runs entirely in-process, so no text is transmitted anywhere to rerank it,
 and it requires the `rerank` extra (see
 [Installation](../getting-started/installation.md)). You can use it through
-`grk eval --rerank` and through the service (`grk serve --rerank`), but not through
-`grk search`.
+`grk eval --rerank` and through the service (`grk serve --rerank` or
+`grk serve-mcp --rerank`), but not through `grk search`.
 
 Raw cross-encoder logits are unbounded and often negative, so groundkit applies
 sigmoid normalization before they reach a `RetrievalResult`, whose score contract

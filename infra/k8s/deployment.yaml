@@ -71,9 +71,9 @@ spec:
           env:
             - name: GROUNDKIT_LOG_FORMAT
               value: json
-            # ADR-0022 decision 2: standard OTel names. Inert until the
-            # instrumentation change installs an SDK; harmless before it. Point
-            # OTEL_EXPORTER_OTLP_ENDPOINT at a collector in this cluster.
+            # ADR-0022 decision 2: standard OTel names. Export is off here. To
+            # turn it on, set OTEL_EXPORTER_OTLP_ENDPOINT to a collector in this
+            # cluster and remove the OTEL_TRACES_EXPORTER entry below.
             - name: OTEL_SERVICE_NAME
               value: groundkit
             - name: OTEL_TRACES_EXPORTER

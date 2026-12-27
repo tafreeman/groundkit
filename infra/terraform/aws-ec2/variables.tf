@@ -268,15 +268,15 @@ variable "host_port" {
 
 variable "create_ssm_vpc_endpoints" {
   description = <<-EOT
-    Create the ssm/ssmmessages/ec2messages interface endpoints, so the SSM agent
-    reaches Systems Manager without traversing a NAT or internet gateway. Off by
-    default so an account that already has them, or already has NAT, does not
-    pay twice.
+    Create the SSM interface endpoints named in `ssm_vpc_endpoint_services`
+    (ssm and ssmmessages by default), so the SSM agent reaches Systems Manager
+    without traversing a NAT or internet gateway. Off by default so
+    an account that already has them, or already has NAT, does not pay twice.
 
     This covers the SSM CONTROL CHANNEL ONLY. It does not make a subnet with no
     egress work: bootstrap runs `dnf install -y docker` against Amazon Linux's
     CDN and then pulls the container image, and neither is reachable through
-    these three endpoints. Setting this on a subnet with no other egress leaves
+    these endpoints. Setting this on a subnet with no other egress leaves
     an instance you can open a session to and a service that was never
     installed. See the module README for what a genuinely egress-free
     deployment would take.
