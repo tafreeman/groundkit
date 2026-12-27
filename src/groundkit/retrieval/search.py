@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Final, Literal
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
 from groundkit.config import RetrievalConfig
 from groundkit.contracts import (
@@ -26,7 +27,7 @@ from groundkit.errors import ConfigurationError, RetrievalError
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.bm25 import BM25Index
 from groundkit.index.dense import verify_dense_side_present
-from groundkit.index.protocols import DocumentRecord, DocumentRecordStoreProtocol
+from groundkit.index.protocols import DocumentRecord
 from groundkit.retrieval.fusion import reciprocal_rank_fusion
 from groundkit.telemetry import get_tracer, span_attributes
 
@@ -336,9 +337,9 @@ class Retriever:
                     metadata = {"stage": stage, "top_k": k}
                 elif mode == "hybrid":
                     embedder, vector_store = self._require_dense(mode)
-                    bm25_pairs = await self._bm25_search(query, k)
-                    dense_pairs = await self._dense_candidates(
-                        query, k, lookup, embedder, vector_store
+                    bm25_pairs, dense_pairs = await asyncio.gather(
+                        self._bm25_search(query, k),
+                        self._dense_candidates(query, k, lookup, embedder, vector_store),
                     )
                     fused = reciprocal_rank_fusion(
                         [bm25_pairs, dense_pairs], rrf_k=self._config.rrf_k, top_k=k
@@ -583,12 +584,18 @@ class Retriever:
         pre-GK-019 shape paid for the whole ``documents`` table before the
         first hit was examined.
         """
+        out_of_snapshot_ids = [
+            chunk.document_id
+            for chunk, _ in pairs
+            if chunk.document_id not in self._documents_at_open
+        ]
+        records = await lookup.get_many(out_of_snapshot_ids) if out_of_snapshot_ids else {}
         kept: list[tuple[Chunk, float]] = []
         for chunk, score in pairs:
             if chunk.document_id in self._documents_at_open:
                 kept.append((chunk, score))
                 continue
-            if await lookup.get(chunk.document_id) is not None:
+            if records[chunk.document_id] is not None:
                 continue
             raise RetrievalError(
                 f"Index inconsistency: dense hit for chunk {chunk.chunk_id} references "
@@ -632,11 +639,15 @@ class Retriever:
                 closed rather than emit an unverifiable citation.
         """
         threshold = self._config.score_threshold if apply_threshold else None
+        surviving = [
+            (chunk, score) for chunk, score in pairs if threshold is None or score >= threshold
+        ]
+        if not surviving:
+            return []
+        records = await lookup.get_many(chunk.document_id for chunk, _ in surviving)
         results: list[RetrievalResult] = []
-        for chunk, score in pairs:
-            if threshold is not None and score < threshold:
-                continue
-            record = await lookup.get(chunk.document_id)
+        for chunk, score in surviving:
+            record = records[chunk.document_id]
             if record is None:
                 raise RetrievalError(
                     f"Index inconsistency: chunk {chunk.chunk_id} references "
@@ -659,6 +670,18 @@ class Retriever:
         return results
 
 
+@runtime_checkable
+class _BatchDocumentRecordStore(Protocol):
+    async def get_document_records_by_ids(
+        self, document_ids: Iterable[str]
+    ) -> dict[str, DocumentRecord]: ...
+
+
+@runtime_checkable
+class _SingleDocumentRecordStore(Protocol):
+    async def get_document_record(self, document_id: str) -> DocumentRecord | None: ...
+
+
 class _DocumentRecordLookup:
     """Answers "which document is this, and is it still there?" for ONE search.
 
@@ -672,21 +695,21 @@ class _DocumentRecordLookup:
     every hit against it, so each answer here is read at or after the moment
     the old one was.
 
-    Two branches, chosen once per search rather than per hit:
+    Three branches, chosen once per search rather than per hit:
 
-    - **Keyed** (:class:`~groundkit.index.protocols.DocumentRecordStoreProtocol`,
-      which every :class:`~groundkit.index.metadata.SQLiteMetadataStore`
-      implements): one primary-key seek per distinct document actually hit.
-      Cost is proportional to the results, which is what the question was.
+    - **Batched keyed** (any store implementing ``get_document_records_by_ids``,
+      including :class:`~groundkit.index.metadata.SQLiteMetadataStore`): one
+      batched primary-key query for all uncached distinct document IDs.
+    - **Single-key** (any store implementing ``get_document_record``, such as a
+      custom :class:`~groundkit.index.protocols.DocumentRecordStoreProtocol`
+      double without the batch method): one primary-key seek per distinct
+      document actually hit.
     - **Full table** (any other store): the pre-GK-019 path, kept as the
       fallback so no store is refused for lacking an optional capability.
-      Reads ``get_document_sources`` once, lazily — on the first miss, not
-      on construction — so a search that resolves nothing reads nothing, and
-      wraps each bare source in a :class:`DocumentRecord` at the
-      ``text``/``None`` default. That is honest rather than a silent
-      downgrade: a store with no way to report ``source_class``/``extractor``
-      never had richer data to report, unlike the ADR-0016 fail-open defect
-      where a real store dropped a value it *did* have.
+      Reads ``get_document_records`` (or ``get_document_sources``) once, lazily
+      — on the first miss, not on construction — so a search that resolves
+      nothing reads nothing, and wraps each bare source in a
+      :class:`DocumentRecord` at the ``text``/``None`` default.
 
     A memoized ``None`` is a real answer — "no such document" — and is
     cached like any other, because both callers fail closed on it and
@@ -695,8 +718,11 @@ class _DocumentRecordLookup:
 
     def __init__(self, store: MetadataStoreProtocol) -> None:
         self._store = store
-        self._keyed: DocumentRecordStoreProtocol | None = (
-            store if isinstance(store, DocumentRecordStoreProtocol) else None
+        self._batch: _BatchDocumentRecordStore | None = (
+            store if isinstance(store, _BatchDocumentRecordStore) else None
+        )
+        self._single: _SingleDocumentRecordStore | None = (
+            store if isinstance(store, _SingleDocumentRecordStore) else None
         )
         self._cache: dict[str, DocumentRecord | None] = {}
         self._materialized = False
@@ -705,13 +731,36 @@ class _DocumentRecordLookup:
         """Return ``document_id``'s record, or ``None`` if the store has no such document."""
         if document_id in self._cache:
             return self._cache[document_id]
-        record = (
-            await self._keyed.get_document_record(document_id)
-            if self._keyed is not None
-            else await self._from_full_table(document_id)
-        )
+        if self._single is not None:
+            record = await self._single.get_document_record(document_id)
+        elif self._batch is not None:
+            record = (await self._batch.get_document_records_by_ids([document_id])).get(document_id)
+        else:
+            record = await self._from_full_table(document_id)
         self._cache[document_id] = record
         return record
+
+    async def get_many(self, document_ids: Iterable[str]) -> dict[str, DocumentRecord | None]:
+        """Return records for ``document_ids``, batch-fetching all uncached IDs when supported.
+
+        Populates the per-search memo map for both found records and missing
+        ``None`` entries so repeated lookups within the same search never hit
+        the store twice.
+        """
+        unique_ids = list(dict.fromkeys(document_ids))
+        missing = [doc_id for doc_id in unique_ids if doc_id not in self._cache]
+        if missing:
+            if self._batch is not None:
+                found = await self._batch.get_document_records_by_ids(missing)
+                for doc_id in missing:
+                    self._cache[doc_id] = found.get(doc_id)
+            elif self._single is not None:
+                for doc_id in missing:
+                    self._cache[doc_id] = await self._single.get_document_record(doc_id)
+            else:
+                for doc_id in missing:
+                    self._cache[doc_id] = await self._from_full_table(doc_id)
+        return {doc_id: self._cache[doc_id] for doc_id in unique_ids}
 
     async def _from_full_table(self, document_id: str) -> DocumentRecord | None:
         """Fallback branch: materialize ``documents`` once, then answer from it.

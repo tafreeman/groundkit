@@ -46,6 +46,7 @@ flat-import convention ``test_protocol_conformance``'s shared
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -260,6 +261,11 @@ class DelegatingMetadataStore:
 
     async def get_document_record(self, document_id: str) -> DocumentRecord | None:
         return await self._inner.get_document_record(document_id)
+
+    async def get_document_records_by_ids(
+        self, document_ids: Iterable[str]
+    ) -> dict[str, DocumentRecord]:
+        return await self._inner.get_document_records_by_ids(document_ids)
 
     async def get_document_records(self) -> dict[str, DocumentRecord]:
         return await self._inner.get_document_records()
