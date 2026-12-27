@@ -477,6 +477,38 @@ class InMemoryVectorStore:
         self._vectors = kept_vectors
         return removed
 
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every document in ``document_ids``.
+
+        Implements :class:`~groundkit.index.protocols.BatchVectorStoreProtocol`.
+
+        Args:
+            document_ids: Document IDs whose chunks should be removed.
+
+        Returns:
+            Total number of vectors actually removed.
+
+        Raises:
+            StorageError: Any ID fails :func:`_validate_document_id`.
+        """
+        if not document_ids:
+            return 0
+        for doc_id in document_ids:
+            _validate_document_id(doc_id)
+        targets = set(document_ids)
+        kept_chunks: list[Chunk] = []
+        kept_vectors: list[list[float]] = []
+        removed = 0
+        for chunk, vector in zip(self._chunks, self._vectors, strict=True):
+            if chunk.document_id in targets:
+                removed += 1
+            else:
+                kept_chunks.append(chunk)
+                kept_vectors.append(vector)
+        self._chunks = kept_chunks
+        self._vectors = kept_vectors
+        return removed
+
 
 def _import_lancedb() -> tuple[Any, Any]:
     """Import ``lancedb`` and ``pyarrow`` on demand.
@@ -895,6 +927,39 @@ class LanceDBVectorStore:
                 return 0
             before = await asyncio.to_thread(self._table.count_rows)
             await asyncio.to_thread(self._table.delete, predicate)
+            after = await asyncio.to_thread(self._table.count_rows)
+        return int(before) - int(after)
+
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every document in ``document_ids`` in one locked pass.
+
+        Implements :class:`~groundkit.index.protocols.BatchVectorStoreProtocol`.
+
+        Args:
+            document_ids: Document IDs whose chunks should be removed.
+
+        Returns:
+            Total number of vectors actually removed, counted before and after.
+
+        Raises:
+            StorageError: Any ID fails :func:`_validate_document_id`.
+        """
+        if not document_ids:
+            return 0
+        unique_ids = list(dict.fromkeys(document_ids))
+        predicates = [_build_delete_predicate(doc_id) for doc_id in unique_ids]
+        # Chunk large OR predicates so SQL expression depth stays bounded.
+        chunk_size = 256
+        combined_predicates = [
+            " OR ".join(predicates[start : start + chunk_size])
+            for start in range(0, len(predicates), chunk_size)
+        ]
+        async with self._lock:
+            if self._table is None:
+                return 0
+            before = await asyncio.to_thread(self._table.count_rows)
+            for predicate in combined_predicates:
+                await asyncio.to_thread(self._table.delete, predicate)
             after = await asyncio.to_thread(self._table.count_rows)
         return int(before) - int(after)
 

@@ -43,6 +43,8 @@ from groundkit.index.bm25 import BM25Index
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
 from groundkit.index.metadata import SQLiteMetadataStore
 from groundkit.index.protocols import (
+    BatchMetadataStoreProtocol,
+    BatchVectorStoreProtocol,
     LexicalIndexProtocol,
     MetadataStoreProtocol,
     VectorStoreProtocol,
@@ -686,3 +688,16 @@ class TestSearchCallableConformance:
 
     def test_retriever_search_matches_search_callable(self) -> None:
         assert_signature_parity(SearchCallable, Retriever, member_map={"__call__": "search"})
+
+
+class TestBatchStoreProtocolConformance:
+    """Optional batch capability protocols for metadata and vector stores."""
+
+    def test_sqlite_metadata_store_matches_batch_metadata_protocol(self) -> None:
+        assert_signature_parity(BatchMetadataStoreProtocol, SQLiteMetadataStore)
+
+    def test_in_memory_vector_store_matches_batch_vector_protocol(self) -> None:
+        assert_signature_parity(BatchVectorStoreProtocol, InMemoryVectorStore)
+
+    def test_lancedb_vector_store_matches_batch_vector_protocol(self) -> None:
+        assert_signature_parity(BatchVectorStoreProtocol, LanceDBVectorStore)

@@ -36,16 +36,21 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from groundkit import snapshots
-from groundkit.config import ChunkingConfig
+from groundkit.config import ChunkingConfig, EmbeddingConfig
 from groundkit.errors import ConfigurationError, IngestionError
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.dense import verify_dense_side_present
+from groundkit.index.protocols import (
+    BatchMetadataStoreProtocol,
+    BatchVectorStoreProtocol,
+    DocumentReplacement,
+)
 from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.ingestion.pipeline import DEFAULT_MAX_CONCURRENT, discover_files
 from groundkit.telemetry import get_tracer, span_attributes
@@ -59,6 +64,16 @@ if TYPE_CHECKING:
     from groundkit.providers.protocols import EmbeddingProtocol
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+#: Default maximum wait in Stage 2 before flushing a partial batch so a slow
+#: file in Stage 1 cannot stall embedding of already-prepared documents.
+DEFAULT_BATCH_FLUSH_INTERVAL_SECONDS: float = 0.05
+
+#: Bounded capacity of the Stage 2 -> Stage 3 channel so slow disk writes apply
+#: backpressure upstream without letting embedded batches accumulate unboundedly.
+DEFAULT_EMBED_QUEUE_SIZE: int = 2
 
 #: Tracer for this module's two ingest spans (ADR-0022 decision 5): one per
 #: public entry point (`index_source`, `index_directory`), never one per file
@@ -158,6 +173,24 @@ class _SourceOutcome:
     vectors_deleted: int = 0
 
 
+@dataclass(frozen=True)
+class _PreparedDocument:
+    """A changed document prepared by Stage 1 for Stage 2 batching."""
+
+    doc: Document
+    doc_hash: str
+    chunks: list[Chunk]
+
+
+@dataclass(frozen=True)
+class _EmbeddedBatch:
+    """A flushed batch of prepared documents and their embeddings for Stage 3."""
+
+    items: list[_PreparedDocument]
+    chunks: list[Chunk]
+    embeddings: list[list[float]]
+
+
 class Indexer:
     """Ingest sources into the persisted index, incrementally.
 
@@ -233,6 +266,8 @@ class Indexer:
         vector_store: VectorStoreProtocol | None = None,
         collection: str | None = None,
         snapshot_dir: Path | None = None,
+        batch_chunk_target: int | None = None,
+        batch_flush_interval_seconds: float = DEFAULT_BATCH_FLUSH_INTERVAL_SECONDS,
     ) -> None:
         # The dense pair is validated at construction, not discovered
         # mid-ingest: half a dense path is always a caller bug, and each
@@ -249,6 +284,10 @@ class Indexer:
                 "with nothing to produce vectors, the store could never be written to."
             ),
         )
+        if batch_flush_interval_seconds <= 0:
+            raise ValueError(
+                f"batch_flush_interval_seconds must be > 0, got {batch_flush_interval_seconds}"
+            )
         self._store = store
         self._loader = loader
         self._chunker: ChunkerProtocol
@@ -267,6 +306,8 @@ class Indexer:
         # so cleanup is this class's job, and a collection that never
         # ingested a URL pays nothing for it.
         self._snapshot_dir = snapshot_dir
+        self._batch_chunk_target = _resolve_batch_chunk_target(embedder, batch_chunk_target)
+        self._batch_flush_interval_seconds = batch_flush_interval_seconds
         # True once this instance has successfully bound the collection
         # manifest; see _ensure_manifest for why binding waits for the
         # first real dense write instead of happening here or at run start.
@@ -447,39 +488,13 @@ class Indexer:
         except OSError as exc:
             raise IngestionError(f"Failed to walk directory {source_dir!r}: {exc}") from exc
 
-        semaphore = asyncio.Semaphore(max_concurrent)
+        if files:
+            totals = await self._run_staged_pipeline(files, max_concurrent)
+        else:
+            totals = _SourceOutcome()
 
-        async def _one(path: Path) -> _SourceOutcome:
-            async with semaphore:
-                return await self._process(str(path))
-
-        # return_exceptions=True: a bare gather propagates the first failure
-        # immediately and cancels every in-flight sibling, which can land a
-        # CancelledError between a sibling's dense write and its SQLite
-        # commit — the one window the ordering invariant above cannot make
-        # self-healing, since the interrupted document never gets to record
-        # that it is mid-write. Letting every _process finish or fail on its
-        # own costs nothing (the failure still propagates, below) and leaves
-        # no torn write behind.
-        settled = await asyncio.gather(*(_one(path) for path in files), return_exceptions=True)
-
-        outcomes: list[_SourceOutcome] = []
-        first_error: BaseException | None = None
-        for result in settled:
-            if isinstance(result, BaseException):
-                # files is path-sorted and gather resolves in argument order,
-                # so "first" is deterministic across runs.
-                if first_error is None:
-                    first_error = result
-            else:
-                outcomes.append(result)
-        if first_error is not None:
-            raise first_error
-
-        totals = _aggregate(outcomes)
-
-        # Runs after every _process call has completed, so it can never see
-        # (and re-count) a document _process already deleted above.
+        # Runs after every stage has completed, so it can never see
+        # (and re-count) a document already deleted above.
         missing_pruned, missing_vectors_deleted = await self._prune_missing(root, files)
         pruned = totals.documents_pruned + missing_pruned
         vectors_deleted = totals.vectors_deleted + missing_vectors_deleted
@@ -504,6 +519,381 @@ class Indexer:
             vectors_written=totals.vectors_written,
             vectors_deleted=vectors_deleted,
         )
+
+    async def _run_staged_pipeline(self, files: list[Path], max_concurrent: int) -> _SourceOutcome:
+        """Run the three-stage producer-consumer directory ingestion pipeline.
+
+        Stage 1 (bounded pool of ``max_concurrent`` workers) loads files, checks
+        fingerprints, cleans up unchanged snapshots, prunes emptied sources,
+        chunks changed documents in worker threads via ``asyncio.to_thread``,
+        and enqueues prepared documents into ``prepared_queue``.
+
+        Stage 2 drains ``prepared_queue`` into batches flushed by chunk count
+        threshold, flush interval, duplicate source, or Stage 1 completion,
+        embeds each flushed batch once on dense-enabled runs, and enqueues the
+        embedded batch into ``embed_queue``.
+
+        Stage 3 persists each embedded batch under the dense-first, SQLite-last
+        ordering invariant without being cancelled between ``vector_store.add``
+        and the SQLite commit.
+        """
+        target_chunks = self._batch_chunk_target
+        flush_interval = self._batch_flush_interval_seconds
+        prepared_queue: asyncio.Queue[_PreparedDocument | None] = asyncio.Queue(
+            maxsize=max(max_concurrent * 2, target_chunks)
+        )
+        embed_queue: asyncio.Queue[_EmbeddedBatch | None] = asyncio.Queue(
+            maxsize=DEFAULT_EMBED_QUEUE_SIZE
+        )
+
+        stop_accepting = asyncio.Event()
+        downstream_failed = asyncio.Event()
+        stage3_failed = asyncio.Event()
+        cancel_stage3 = asyncio.Event()
+
+        stage1_errors: list[tuple[int, BaseException]] = []
+        stage2_error: BaseException | None = None
+        stage3_error: BaseException | None = None
+
+        skipped = 0
+        pruned = 0
+        stage1_vectors_deleted = 0
+        indexed = 0
+        chunks_written = 0
+        vectors_written = 0
+        stage3_vectors_deleted = 0
+
+        next_index = 0
+
+        async def _stage1_worker() -> None:
+            nonlocal next_index, skipped, pruned, stage1_vectors_deleted
+            while not stop_accepting.is_set():
+                if next_index >= len(files):
+                    return
+                file_idx = next_index
+                next_index += 1
+                path = files[file_idx]
+                try:
+                    w_skipped, w_pruned, w_vdel = await self._prepare_source(
+                        str(path), prepared_queue, downstream_failed
+                    )
+                    skipped += w_skipped
+                    pruned += w_pruned
+                    stage1_vectors_deleted += w_vdel
+                except Exception as exc:
+                    stage1_errors.append((file_idx, exc))
+                    stop_accepting.set()
+                    return
+
+        async def _stage1_prepare() -> None:
+            worker_count = min(max_concurrent, len(files))
+            workers = [asyncio.create_task(_stage1_worker()) for _ in range(worker_count)]
+            try:
+                await asyncio.gather(*workers)
+            except asyncio.CancelledError:
+                for worker in workers:
+                    if not worker.done():
+                        worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            finally:
+                await _put_or_abort(prepared_queue, None, downstream_failed)
+
+        async def _stage2_batch_and_embed() -> None:
+            nonlocal stage2_error
+            loop = asyncio.get_running_loop()
+            embedder = self._embedder
+            vector_store = self._vector_store
+            dense = embedder is not None and vector_store is not None
+
+            pending: list[_PreparedDocument] = []
+            pending_sources: set[str] = set()
+            pending_chunks = 0
+            batch_started_at: float | None = None
+
+            async def _flush() -> bool:
+                nonlocal pending, pending_sources, pending_chunks, batch_started_at
+                if not pending:
+                    return True
+                items = pending
+                pending = []
+                pending_sources = set()
+                pending_chunks = 0
+                batch_started_at = None
+
+                batch_chunks = [chunk for item in items for chunk in item.chunks]
+                batch_embeddings: list[list[float]] = []
+                if dense and embedder is not None and batch_chunks:
+                    batch_embeddings = await embedder.embed(
+                        [chunk.content for chunk in batch_chunks]
+                    )
+                embedded = _EmbeddedBatch(
+                    items=items,
+                    chunks=batch_chunks,
+                    embeddings=batch_embeddings,
+                )
+                return await _put_or_abort(embed_queue, embedded, stage3_failed)
+
+            try:
+                while not stage3_failed.is_set():
+                    timeout: float | None = None
+                    if batch_started_at is not None:
+                        elapsed = loop.time() - batch_started_at
+                        timeout = max(0.0, flush_interval - elapsed)
+
+                    aborted, timed_out, item = await _get_or_abort(
+                        prepared_queue, stage3_failed, timeout
+                    )
+                    if aborted:
+                        break
+                    if timed_out:
+                        if not await _flush():
+                            break
+                        continue
+                    if item is None:
+                        await _flush()
+                        break
+
+                    if item.doc.source in pending_sources and not await _flush():
+                        break
+                    pending.append(item)
+                    pending_sources.add(item.doc.source)
+                    pending_chunks += len(item.chunks)
+                    if batch_started_at is None:
+                        batch_started_at = loop.time()
+
+                    saw_sentinel = False
+                    while pending_chunks < target_chunks and not stage3_failed.is_set():
+                        try:
+                            next_item = prepared_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if next_item is None:
+                            saw_sentinel = True
+                            break
+                        if next_item.doc.source in pending_sources:
+                            if not await _flush():
+                                saw_sentinel = True
+                                break
+                            batch_started_at = loop.time()
+                        pending.append(next_item)
+                        pending_sources.add(next_item.doc.source)
+                        pending_chunks += len(next_item.chunks)
+
+                    if stage3_failed.is_set():
+                        break
+                    if pending_chunks >= target_chunks or saw_sentinel:
+                        if not await _flush():
+                            break
+                        if saw_sentinel:
+                            break
+            except Exception as exc:
+                stage2_error = exc
+                stop_accepting.set()
+                downstream_failed.set()
+            finally:
+                await _put_or_abort(embed_queue, None, stage3_failed)
+
+        async def _stage3_persist() -> None:
+            nonlocal stage3_error, indexed, chunks_written, vectors_written, stage3_vectors_deleted
+            try:
+                while not cancel_stage3.is_set():
+                    aborted, _, batch = await _get_or_abort(
+                        embed_queue, cancel_stage3, timeout=None
+                    )
+                    if aborted or batch is None:
+                        break
+                    b_indexed, b_chunks, b_vw, b_vd = await self._persist_batch(batch)
+                    indexed += b_indexed
+                    chunks_written += b_chunks
+                    vectors_written += b_vw
+                    stage3_vectors_deleted += b_vd
+            except Exception as exc:
+                stage3_error = exc
+                stop_accepting.set()
+                downstream_failed.set()
+                stage3_failed.set()
+
+        stage1_task = asyncio.create_task(_stage1_prepare())
+        stage2_task = asyncio.create_task(_stage2_batch_and_embed())
+        stage3_task = asyncio.create_task(_stage3_persist())
+        try:
+            # Shield stage3_task from gather's automatic child cancellation so
+            # an outer cancellation never lands between vector_store.add and
+            # the SQLite commit; cancel_stage3 stops Stage 3 cleanly between
+            # batches instead.
+            await asyncio.gather(stage1_task, stage2_task, asyncio.shield(stage3_task))
+        except asyncio.CancelledError:
+            stop_accepting.set()
+            downstream_failed.set()
+            cancel_stage3.set()
+            stage1_task.cancel()
+            stage2_task.cancel()
+            await asyncio.gather(stage1_task, stage2_task, return_exceptions=True)
+            # Never cancel Stage 3 mid-write: allow any in-flight
+            # vector_store.add -> SQLite commit to finish cleanly.
+            await asyncio.shield(stage3_task)
+            raise
+
+        if stage1_errors:
+            stage1_errors.sort(key=lambda pair: pair[0])
+            raise stage1_errors[0][1]
+        if stage2_error is not None:
+            raise stage2_error
+        if stage3_error is not None:
+            raise stage3_error
+
+        return _SourceOutcome(
+            documents_indexed=indexed,
+            documents_skipped=skipped,
+            chunks_written=chunks_written,
+            documents_pruned=pruned,
+            vectors_written=vectors_written,
+            vectors_deleted=stage1_vectors_deleted + stage3_vectors_deleted,
+        )
+
+    async def _prepare_source(
+        self,
+        source: str,
+        prepared_queue: asyncio.Queue[_PreparedDocument | None],
+        downstream_failed: asyncio.Event,
+    ) -> tuple[int, int, int]:
+        """Stage 1 work for one source: load, fingerprint-skip/prune, chunk, enqueue.
+
+        Returns:
+            ``(documents_skipped, documents_pruned, vectors_deleted)``.
+        """
+        try:
+            documents = await self._loader.load(source)
+        except IngestionError:
+            raise
+        except Exception as exc:
+            raise IngestionError(f"Loader failed for {sanitize_url(source)!r}: {exc}") from exc
+
+        if not documents:
+            pruned, vectors_deleted = await self._prune_emptied_source(source)
+            return 0, pruned, vectors_deleted
+
+        skipped = 0
+        for doc in documents:
+            if downstream_failed.is_set():
+                return skipped, 0, 0
+            doc_hash = _processing_fingerprint(doc, self._chunker, self._chunking_config)
+            stored = await self._store.get_document_hash(doc.source)
+            if stored == doc_hash:
+                logger.debug("Unchanged, skipping: %s", doc.source)
+                await self._remove_snapshot(doc.document_id)
+                skipped += 1
+                continue
+
+            try:
+                chunks = await asyncio.to_thread(
+                    self._chunker.chunk, doc, config=self._chunking_config
+                )
+            except Exception as exc:
+                raise IngestionError(
+                    f"Chunking failed for document {doc.document_id}: {exc}"
+                ) from exc
+
+            prepared = _PreparedDocument(doc=doc, doc_hash=doc_hash, chunks=chunks)
+            if not await _put_or_abort(prepared_queue, prepared, downstream_failed):
+                return skipped, 0, 0
+
+        return skipped, 0, 0
+
+    async def _persist_batch(self, batch: _EmbeddedBatch) -> tuple[int, int, int, int]:
+        """Stage 3 persistence for one embedded batch — dense first, SQLite last.
+
+        Preserves every ordering invariant of :meth:`_persist_document`:
+        - Colliding prior IDs (``old_id == doc.document_id``) are deleted
+          before ``vector_store.add`` so new vectors are never deleted.
+        - Non-colliding superseded prior IDs are deleted *after*
+          ``vector_store.add`` so a failure never leaves a document vectorless.
+        - All documents in the batch commit to SQLite after dense mutations
+          succeed, in one transaction when ``self._store`` implements
+          :class:`BatchMetadataStoreProtocol` (falling back to
+          :meth:`MetadataStoreProtocol.replace_document` otherwise).
+        - Replaced snapshots are removed only after SQLite commits.
+
+        Returns:
+            ``(documents_indexed, chunks_written, vectors_written, vectors_deleted)``.
+        """
+        embedder = self._embedder
+        vector_store = self._vector_store
+        dense = embedder is not None and vector_store is not None
+        vectors_written = 0
+        vectors_deleted = 0
+
+        old_ids: list[str | None]
+        if dense or self._snapshot_dir is not None:
+            old_ids = [await self._store.get_document_id(item.doc.source) for item in batch.items]
+        else:
+            old_ids = [None] * len(batch.items)
+
+        if embedder is not None and vector_store is not None:
+            await self._ensure_manifest(embedder)
+            colliding_old_ids: list[str] = []
+            superseded_old_ids: list[str] = []
+            for item, old_id in zip(batch.items, old_ids, strict=True):
+                if old_id is None:
+                    continue
+                if old_id == item.doc.document_id:
+                    colliding_old_ids.append(old_id)
+                else:
+                    superseded_old_ids.append(old_id)
+
+            if colliding_old_ids:
+                vectors_deleted += await self._delete_vectors_batch(vector_store, colliding_old_ids)
+            if batch.chunks:
+                await vector_store.add(batch.chunks, batch.embeddings)
+                vectors_written = len(batch.embeddings)
+            if superseded_old_ids:
+                vectors_deleted += await self._delete_vectors_batch(
+                    vector_store, superseded_old_ids
+                )
+
+        if isinstance(self._store, BatchMetadataStoreProtocol):
+            replacements = [
+                DocumentReplacement(
+                    source=item.doc.source,
+                    document_id=item.doc.document_id,
+                    content_hash=item.doc_hash,
+                    chunks=item.chunks,
+                    source_class=item.doc.source_class,
+                    extractor=item.doc.extractor,
+                )
+                for item in batch.items
+            ]
+            await self._store.replace_documents(replacements)
+        else:
+            for item in batch.items:
+                await self._store.replace_document(
+                    source=item.doc.source,
+                    document_id=item.doc.document_id,
+                    content_hash=item.doc_hash,
+                    chunks=item.chunks,
+                    source_class=item.doc.source_class,
+                    extractor=item.doc.extractor,
+                )
+
+        for item, old_id in zip(batch.items, old_ids, strict=True):
+            if old_id is not None and old_id != item.doc.document_id:
+                await self._remove_snapshot(old_id)
+
+        return len(batch.items), len(batch.chunks), vectors_written, vectors_deleted
+
+    async def _delete_vectors_batch(
+        self, vector_store: VectorStoreProtocol, document_ids: list[str]
+    ) -> int:
+        """Delete vectors for ``document_ids``, using batch delete when supported."""
+        if not document_ids:
+            return 0
+        if isinstance(vector_store, BatchVectorStoreProtocol):
+            return await vector_store.delete_many(document_ids)
+        total = 0
+        for doc_id in document_ids:
+            total += await vector_store.delete(doc_id)
+        return total
 
     async def _verify_identity(self) -> None:
         """Verify the collection manifest before any run does work.
@@ -980,16 +1370,102 @@ class Indexer:
         return 0, 0
 
 
-def _aggregate(outcomes: list[_SourceOutcome]) -> _SourceOutcome:
-    """Sum per-source outcomes into a new combined outcome (inputs untouched)."""
-    return _SourceOutcome(
-        documents_indexed=sum(o.documents_indexed for o in outcomes),
-        documents_skipped=sum(o.documents_skipped for o in outcomes),
-        chunks_written=sum(o.chunks_written for o in outcomes),
-        documents_pruned=sum(o.documents_pruned for o in outcomes),
-        vectors_written=sum(o.vectors_written for o in outcomes),
-        vectors_deleted=sum(o.vectors_deleted for o in outcomes),
-    )
+def _resolve_batch_chunk_target(embedder: EmbeddingProtocol | None, override: int | None) -> int:
+    """Resolve Stage 2's chunk-count flush threshold.
+
+    Uses ``override`` when explicitly supplied, otherwise matches the
+    embedder's configured ``batch_size`` when available, falling back to
+    :attr:`EmbeddingConfig.batch_size` (32).
+    """
+    if override is not None:
+        if override < 1:
+            raise ValueError(f"batch_chunk_target must be >= 1, got {override}")
+        return override
+    if embedder is not None:
+        config = getattr(embedder, "_config", None)
+        batch_size = getattr(config, "batch_size", None)
+        if isinstance(batch_size, int) and not isinstance(batch_size, bool) and batch_size > 0:
+            return batch_size
+    return EmbeddingConfig().batch_size
+
+
+async def _put_or_abort(queue: asyncio.Queue[_T], item: _T, abort: asyncio.Event) -> bool:
+    """Put ``item`` into ``queue`` unless ``abort`` fires first.
+
+    Returns ``True`` if ``item`` was enqueued, ``False`` if aborted before
+    space became available.
+    """
+    if abort.is_set():
+        return False
+    try:
+        queue.put_nowait(item)
+        return True
+    except asyncio.QueueFull:
+        pass
+    put_task = asyncio.create_task(queue.put(item))
+    abort_task = asyncio.create_task(abort.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {put_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if put_task in done and not put_task.cancelled():
+            put_task.result()
+            return True
+        return False
+    except BaseException:
+        for task in (put_task, abort_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(put_task, abort_task, return_exceptions=True)
+        raise
+
+
+async def _get_or_abort(
+    queue: asyncio.Queue[_T], abort: asyncio.Event, timeout: float | None
+) -> tuple[bool, bool, _T | None]:
+    """Get one item from ``queue``, racing against ``abort`` and ``timeout``.
+
+    Returns:
+        ``(aborted, timed_out, item)``.
+    """
+    if abort.is_set():
+        return True, False, None
+    try:
+        return False, False, queue.get_nowait()
+    except asyncio.QueueEmpty:
+        pass
+    if timeout is not None and timeout <= 0.0:
+        return False, True, None
+
+    get_task = asyncio.create_task(queue.get())
+    abort_task = asyncio.create_task(abort.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {get_task, abort_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if abort.is_set():
+            if get_task in done and not get_task.cancelled():
+                get_task.result()
+            return True, False, None
+        if get_task in done and not get_task.cancelled():
+            return False, False, get_task.result()
+        return False, True, None
+    except BaseException:
+        for task in (get_task, abort_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(get_task, abort_task, return_exceptions=True)
+        raise
 
 
 def _processing_fingerprint(

@@ -37,7 +37,7 @@ from typing import Any, Final, TypeVar
 
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
-from groundkit.index.protocols import DocumentRecord
+from groundkit.index.protocols import DocumentRecord, DocumentReplacement
 from groundkit.utils.path_safety import ensure_within_base
 
 logger = logging.getLogger(__name__)
@@ -757,6 +757,57 @@ class SQLiteMetadataStore:
                         f"document_id {document_id!r} for source {source!r}"
                     )
             self._insert_chunks(chunks)
+            self._bump_generation()
+            self._conn.commit()
+
+        await self._run(_op)
+
+    async def replace_documents(self, documents: list[DocumentReplacement]) -> None:
+        """Atomically replace multiple documents and their chunks in one transaction.
+
+        Implements :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol`.
+        Executes all source deletions, document inserts, chunk validations, chunk
+        inserts, a single generation bump, and a single ``self._conn.commit()``
+        inside one :meth:`_run` call. Any failure rolls back the entire batch.
+
+        Args:
+            documents: Batch of :class:`DocumentReplacement` records to commit.
+                An empty list is a no-op (no generation bump, no commit).
+
+        Raises:
+            StorageError: This store predates schema v3, any chunk's
+                ``document_id`` disagrees with its parent document's
+                ``document_id``, chunk metadata is not JSON-serializable, or
+                a backend failure occurs.
+        """
+        self._require_source_class_capable("replace documents")
+        if not documents:
+            return
+        ingested_at = _now_iso()
+
+        def _op() -> None:
+            for item in documents:
+                self._delete_existing_source(item.source)
+                self._conn.execute(
+                    "INSERT INTO documents "
+                    "(document_id, source, content_hash, ingested_at, source_class, extractor) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        item.document_id,
+                        item.source,
+                        item.content_hash,
+                        ingested_at,
+                        item.source_class,
+                        item.extractor,
+                    ),
+                )
+                for chunk in item.chunks:
+                    if chunk.document_id != item.document_id:
+                        raise StorageError(
+                            f"chunk.document_id {chunk.document_id!r} does not match "
+                            f"document_id {item.document_id!r} for source {item.source!r}"
+                        )
+                self._insert_chunks(item.chunks)
             self._bump_generation()
             self._conn.commit()
 
