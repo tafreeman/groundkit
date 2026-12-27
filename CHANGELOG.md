@@ -11,8 +11,17 @@ it scored.
 
 ## [Unreleased]
 
+### Added
+
+- The MCP server now also serves protocol revision 2026-07-28, the current one, over
+  stdio and streamable HTTP. Clients that open with the `initialize` handshake
+  (revisions 2024-11-05 to 2025-11-25) keep working
+  ([ADR-0029](docs/adr/ADR-0029-mcp-sdk-v2-serves-both-protocol-eras.md)).
+
 ### Changed
 
+- The MCP SDK requirement is now `mcp>=2.3,<3`, up from `mcp>=1.29,<2`. An
+  environment that also needs version 1 of the SDK cannot install this release.
 - The minimum Python is now 3.11.5, up from 3.11.0. The fixed releases of
   soupsieve, which the `html` extra installs through beautifulsoup4, need it;
   on 3.11.0 to 3.11.4 the newest installable soupsieve still has three known

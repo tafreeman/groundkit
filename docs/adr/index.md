@@ -79,6 +79,7 @@ requirements rather than an extra.
 | [ADR-0015](ADR-0015-service-dependencies-are-base-not-an-extra.md) | Service dependencies are base requirements, not an optional extra | Accepted |
 | [ADR-0024](ADR-0024-host-header-validation-on-both-transports.md) | The loopback bind is not a boundary against a browser, so `Host` is validated on both transports | Accepted |
 | [ADR-0025](ADR-0025-library-constructors-default-host-validation-on.md) | The library constructors default `Host` validation on, not off | Accepted |
+| [ADR-0029](ADR-0029-mcp-sdk-v2-serves-both-protocol-eras.md) | The MCP server moves to SDK version 2 and serves both protocol eras | Proposed |
 
 ## LLM boundary
 

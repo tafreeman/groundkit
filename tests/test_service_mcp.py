@@ -8,8 +8,8 @@ the meaningful direction for a guard and is explicitly *not* the SPEC.md §8
 revert procedure. Every such test says so in its own docstring rather than
 leaving a reader to assume a revert was performed.
 
-The exception is the leak test: the SDK's ``except Exception as e: return
-self._make_error_result(str(e))`` is live code in the installed ``mcp`` package,
+The exception is the leak test: the SDK's ``except Exception as e: ... error =
+ErrorData(code=0, message=str(e))`` is live code in the installed ``mcp`` package,
 so removing this module's own ``except`` clauses genuinely does make it fail.
 That one is a real regression test, and its docstring names the source lines to
 delete to see it fail.
@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 import mcp.types as types
 import pytest
+from mcp import Client
+from mcp.types.version import LATEST_HANDSHAKE_VERSION
 
 from groundkit.contracts import Chunk
 from groundkit.errors import StorageError
@@ -105,30 +107,22 @@ def _context(index_dir: Path, corpus: Path) -> ServiceContext:
     )
 
 
-async def _call(
-    server: Server[Any, Any], name: str, arguments: dict[str, Any]
-) -> types.CallToolResult:
+async def _call(server: Server[Any], name: str, arguments: dict[str, Any]) -> types.CallToolResult:
     """Invoke a tool through the SDK's real ``tools/call`` dispatch.
 
     Deliberately not a direct call to the module's handler: the whole point of
     the leak test below is what the SDK does with what the handler returns (and
     with what escapes it), so the test has to go through the SDK's wrapper.
+    ``legacy`` is the handshake era, the one that puts an escaping exception's
+    message on the wire; ``test_service_mcp_protocol.py`` covers both eras.
     """
-    handler = server.request_handlers[types.CallToolRequest]
-    result = await handler(
-        types.CallToolRequest(
-            method="tools/call",
-            params=types.CallToolRequestParams(name=name, arguments=arguments),
-        )
-    )
-    payload = result.root
-    assert isinstance(payload, types.CallToolResult)
-    return payload
+    async with Client(server, mode="legacy") as client:
+        return await client.call_tool(name, arguments)
 
 
 def _structured(result: types.CallToolResult) -> dict[str, Any]:
-    assert result.structuredContent is not None
-    return result.structuredContent
+    assert isinstance(result.structured_content, dict)
+    return result.structured_content
 
 
 def _property_names(schema: object) -> set[str]:
@@ -230,7 +224,7 @@ def test_input_schemas_are_generated_from_the_request_models(tmp_path: Path) -> 
         try:
             by_name = {tool.name: tool for tool in await list_tool_definitions(ctx)}
             for spec in TOOLS:
-                assert by_name[spec.name].inputSchema == spec.request_model.model_json_schema()
+                assert by_name[spec.name].input_schema == spec.request_model.model_json_schema()
         finally:
             await ctx.registry.aclose()
 
@@ -255,7 +249,7 @@ def test_no_generated_input_schema_accepts_server_configuration(tmp_path: Path) 
         ctx = _context(index_dir, corpus)
         try:
             for tool in await list_tool_definitions(ctx):
-                for name in _property_names(tool.inputSchema):
+                for name in _property_names(tool.input_schema):
                     assert name not in _FORBIDDEN_SCHEMA_PROPERTIES, (
                         f"{tool.name}.{name} exposes server configuration"
                     )
@@ -281,7 +275,7 @@ def test_tools_advertise_themselves_as_read_only(tmp_path: Path) -> None:
         try:
             for tool in await list_tool_definitions(ctx):
                 assert tool.annotations is not None
-                assert tool.annotations.readOnlyHint is True
+                assert tool.annotations.read_only_hint is True
         finally:
             await ctx.registry.aclose()
 
@@ -305,19 +299,19 @@ def test_every_tool_dispatches_through_call_tool(tmp_path: Path) -> None:
         server = build_mcp_server(ctx)
         try:
             listed = await _call(server, "list_collections", {})
-            assert listed.isError is False
+            assert listed.is_error is False
             assert _structured(listed)[LIST_COLLECTIONS_RESULT_KEY] == ["default"]
 
             searched = await _call(server, "search", {"query": "turbine"})
-            assert searched.isError is False
+            assert searched.is_error is False
             assert _structured(searched)["results"]
 
             fetched = await _call(server, "fetch_chunk", {"chunk_id": chunk_id})
-            assert fetched.isError is False
+            assert fetched.is_error is False
             assert _structured(fetched)["verification"] == "verified"
 
             status = await _call(server, "index_status", {"collection": "default"})
-            assert status.isError is False
+            assert status.is_error is False
             assert _structured(status)["chunk_count"] == 1
         finally:
             await ctx.registry.aclose()
@@ -353,11 +347,11 @@ def test_access_and_failure_logs_promote_structured_fields_under_json_formatting
         try:
             with caplog.at_level(logging.INFO, logger=_MCP_LOGGER):
                 ok_result = await _call(server, "search", {"query": "turbine"})
-                assert ok_result.isError is False
+                assert ok_result.is_error is False
 
                 monkeypatch.setattr(mcp_server, "TOOLS", poisoned)
                 failed_result = await _call(server, "list_collections", {})
-                assert failed_result.isError is True
+                assert failed_result.is_error is True
         finally:
             await ctx.registry.aclose()
 
@@ -421,7 +415,7 @@ def test_an_unknown_tool_name_is_an_error_result_not_a_crash(tmp_path: Path) -> 
         server = build_mcp_server(ctx)
         try:
             result = await _call(server, "ingest", {"path": "/etc"})
-            assert result.isError is True
+            assert result.is_error is True
             assert _structured(result)["kind"] == "invalid_request"
             assert "ingest" not in result.model_dump_json()
         finally:
@@ -444,14 +438,14 @@ def test_invalid_arguments_are_rejected_without_echoing_the_value(tmp_path: Path
         server = build_mcp_server(ctx)
         try:
             result = await _call(server, "search", {"query": "turbine", "top_k": 99999})
-            assert result.isError is True
+            assert result.is_error is True
             structured = _structured(result)
             assert structured["kind"] == "invalid_request"
             assert "top_k" in structured["detail"]
             assert "99999" not in result.model_dump_json()
 
             missing = await _call(server, "search", {})
-            assert missing.isError is True
+            assert missing.is_error is True
             assert _structured(missing)["kind"] == "invalid_request"
         finally:
             await ctx.registry.aclose()
@@ -467,11 +461,10 @@ def test_a_failing_handler_leaks_nothing_through_the_sdk_stringify_path(
 ) -> None:
     """The SDK stringifies escaping exceptions; nothing may escape.
 
-    ``Server.call_tool``'s generated handler ends in ``except Exception as e:
-    return self._make_error_result(str(e))``, which places the raw message in
-    the ``CallToolResult`` a client reads — bypassing ADR-0014 decision 9's
-    allow-list, through which a ``StorageError``'s absolute database path would
-    otherwise reach an unauthenticated caller.
+    On a handshake-era connection the SDK's dispatcher answers an escaping
+    exception with ``ErrorData(code=0, message=str(e))``, bypassing ADR-0014
+    decision 9's allow-list, through which a ``StorageError``'s absolute database
+    path would otherwise reach an unauthenticated caller.
 
     A real regression test, not an injected demonstration: the SDK path is live
     code in the installed package. Delete either ``except`` clause from
@@ -500,7 +493,7 @@ def test_a_failing_handler_leaks_nothing_through_the_sdk_stringify_path(
         server = build_mcp_server(ctx)
         try:
             result = await _call(server, "list_collections", {})
-            assert result.isError is True
+            assert result.is_error is True
             assert _SENTINEL not in result.model_dump_json()
             structured = _structured(result)
             assert structured["kind"] == "storage_error"
@@ -538,7 +531,7 @@ def test_a_non_groundkit_exception_is_rendered_by_the_same_rule(
         server = build_mcp_server(ctx)
         try:
             result = await _call(server, "list_collections", {})
-            assert result.isError is True
+            assert result.is_error is True
             assert _SENTINEL not in result.model_dump_json()
             assert _structured(result)["kind"] == "internal_error"
             assert _structured(result)["detail"] == GENERIC_DETAIL
@@ -564,7 +557,7 @@ def test_unknown_collection_is_refused_and_creates_nothing(tmp_path: Path) -> No
         try:
             before = sorted(path.name for path in index_dir.iterdir())
             result = await _call(server, "index_status", {"collection": "nonexistent"})
-            assert result.isError is True
+            assert result.is_error is True
             assert _structured(result)["kind"] == "collection_not_found"
             assert sorted(path.name for path in index_dir.iterdir()) == before
         finally:
@@ -588,7 +581,7 @@ def test_a_traversal_collection_name_is_a_validation_failure(tmp_path: Path) -> 
         try:
             for name in ("../evil", "../../etc/passwd", ".."):
                 result = await _call(server, "index_status", {"collection": name})
-                assert result.isError is True
+                assert result.is_error is True
                 assert _structured(result)["kind"] == "invalid_request", name
         finally:
             await ctx.registry.aclose()
@@ -607,7 +600,7 @@ def _client_frames() -> bytes:
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": types.LATEST_PROTOCOL_VERSION,
+                "protocolVersion": LATEST_HANDSHAKE_VERSION,
                 "capabilities": {},
                 "clientInfo": {"name": "groundkit-tests", "version": "0"},
             },
