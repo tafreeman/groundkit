@@ -1,9 +1,9 @@
 # Contributing to groundkit
 
-groundkit is spec-driven. [`SPEC.md`](SPEC.md) is the contract, and its §9 is the
-authority on which phases are done. Deviating from it needs an ADR proposal
-first (see [ADRs](#adrs)). This page lists the conventions that CI or a test
-enforces, so you do not learn them by breaking a gate.
+groundkit is spec-driven, so [`SPEC.md`](SPEC.md) is the contract, and its §9 is the
+authority on which phases are done. Deviating from it needs a proposal first, written
+as an architecture decision record (ADR, see [ADRs](#adrs)). This page lists the
+conventions that CI or a test enforces, so you do not learn them by breaking a gate.
 
 ## Setup
 
@@ -22,7 +22,8 @@ pulls in torch) is the exception; see [Gated workflows](#gated-workflows).
 **Gotcha: `uv sync` fails with `os error 32` while a `grk serve-mcp` server runs
 against this checkout.** The server (for example from a Claude Desktop or Claude
 Code MCP client) holds a lock on `.venv/Scripts/grk.exe`, and `uv sync` cannot
-relink it. Stop the server if it is yours to stop. If not:
+relink it. Stop the server if it is yours to stop. If it is not, what to do depends on
+why you were running the sync:
 
 - **Re-running a sync you already did:** skip it with
   `uv run --no-sync pytest ...`.
@@ -85,19 +86,19 @@ uv run coverage report                # whole-package 94% gate
   Kubernetes manifests render with `kubectl kustomize`, and that the Terraform
   module is formatted and validates. Reproducing it needs Docker, `kubectl` and
   Terraform, so most contributors only meet it when changing `infra/`.
-- **audit:** `pip-audit` against a lockfile-derived `requirements-audit.txt`. On a
-  PR it runs only when `uv.lock` or `pyproject.toml` changes.
+- **audit:** `pip-audit` checks a lockfile-derived `requirements-audit.txt` for known
+  vulnerabilities, and on a PR it runs only when `uv.lock` or `pyproject.toml` changes.
 - **secrets:** `gitleaks` over the PR's commits, with `.gitleaks.toml` allowlisting
   known planted test sentinels only.
 
 Four more workflows check every PR:
 
 - **`bm25-floor.yml`** fails when BM25 search quality on the golden corpus drops
-  below `evals/bm25-floor.json`. Run it with
+  below `evals/bm25-floor.json`, and you can reproduce it with
   `uv run python scripts/check_bm25_floor.py`.
 - **`codeql.yml`** runs CodeQL's `security-extended` queries.
-- **`workflow-lint.yml`** runs actionlint and zizmor when a workflow changes.
-  Findings warn until 2027-01-11 and fail the job from that date.
+- **`workflow-lint.yml`** runs actionlint and zizmor when a workflow changes. Its
+  findings are only warnings until 2027-01-11, and they fail the job from that date.
 - **`weakened-checks.yml`** asks for a reason when a PR weakens a check; see
   [Commits and PRs](#commits-and-prs).
 
@@ -142,7 +143,7 @@ model: it says why the module is in and what that costs.
 
 ## Every regression test must be shown to fail first
 
-This rule (SPEC.md §8) applies to any test that closes a named defect: an
+This rule (SPEC.md §8) applies to any test that closes a named defect, such as an
 ADR-0001 port hazard, a review finding or a bug fix.
 
 1. Revert only the source fix, not the test: `git stash push -- <the files your
@@ -162,7 +163,7 @@ coverage cannot tell them apart.
 
 Files are `docs/adr/ADR-NNNN-<slug>.md`, with a four-digit zero-padded number,
 one decision per record, and the alternatives considered as well as the one
-taken. Every ADR is listed in [`docs/adr/index.md`](docs/adr/index.md) and in
+taken. List every new one in both [`docs/adr/index.md`](docs/adr/index.md) and
 `mkdocs.yml`'s `nav`. Deviating from `SPEC.md` needs an ADR proposal first. Do
 not copy another repo's ADR numbering or directory; follow the files under
 `docs/adr/`.
@@ -199,10 +200,9 @@ Use conventional commits:
 <type>(<scope>): <subject>
 ```
 
-Types seen in the log: `feat`, `fix`, `refactor`, `test`, `docs`, `ci`, `perf`,
-`chore`.
-Write the subject in the imperative with no trailing period. The scope is usually
-a package or concern (`ingestion`, `evals`, `index`, `providers`, `terraform`,
+The types seen in the log are `feat`, `fix`, `refactor`, `test`, `docs`, `ci`, `perf`
+and `chore`. Write the subject in the imperative with no trailing period. The scope is
+usually a package or concern (`ingestion`, `evals`, `index`, `providers`, `terraform`,
 `secrets`, `limitations`), not a file name. Examples from `git log`:
 
 ```

@@ -70,10 +70,10 @@ offsets and the ingestion state that makes re-indexing incremental. Content-hash
 runs when data is written, and a collection that has ingested URLs also has a
 `<collection>.snapshots/` directory that holds the fetched content.
 
-Two consequences to know before you deploy:
+This layout has two consequences to know before you deploy:
 
 - **SQLite here is content-bearing data, not just an index.** It holds your document
-  text. Deletion behaviour, file permissions, backup scope and retention are product
+  text, so deletion behaviour, file permissions, backup scope and retention are product
   decisions, not details to settle later.
 - **Deleting a collection means deleting all of its files:** the `.sqlite3` file, the
   `.lance` directory and, if you ingested URLs, the `.snapshots` directory. None is

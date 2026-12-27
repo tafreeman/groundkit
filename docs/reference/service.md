@@ -24,7 +24,7 @@ turns the second off by design. See [Security](../security.md) and
 
 Added in 0.2.2:
 
-- `GET /healthz` checks that the HTTP process responds. It does not read the index.
+- `GET /healthz` checks that the HTTP process responds, without reading the index.
 - `GET /readyz` returns 200 when the configured index path is a directory and 503
   otherwise. It does not check for data or verify retrieval health.
 

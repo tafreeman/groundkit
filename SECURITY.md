@@ -10,7 +10,7 @@ definitions of *MCP*, *citation* and *local-first*, see
 ## Reporting
 
 Report suspected vulnerabilities through GitHub private vulnerability reporting
-on this repository. Please do not open public issues for security reports.
+on this repository, and do not open a public issue for a security report.
 
 ## Version scope
 

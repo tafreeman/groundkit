@@ -19,7 +19,8 @@ clone. It builds a temporary index over the committed golden corpus, scores it w
 same deterministic BM25 path that `grk search` uses and writes a full report to
 `evals/results/latest.json`.
 
-The commands on this page run from a clone. With `pip install groundkit`, drop `uv run`.
+The commands on this page run from a clone, so drop `uv run` if you installed with
+`pip install groundkit`.
 From 0.2.2 on, the package includes the golden corpus and judgments, and `grk eval` uses
 them when the current directory has no `evals/corpus` and `evals/judgments.jsonl`.
 

@@ -1,9 +1,9 @@
 # Quickstart
 
 This page indexes a small document, searches it and checks a result against its
-source. It continues from
+source, without any credentials or a model server. It continues from
 [Installation](installation.md), so run the commands below in a new working
-directory. You do not need any credentials or a model server.
+directory.
 
 ```bash
 python -m pip install groundkit

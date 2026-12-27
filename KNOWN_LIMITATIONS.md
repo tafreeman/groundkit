@@ -8,7 +8,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 ## Read this first
 
 - **`grk ingest` cannot read local `.pdf` or `.html` files.** It reads `.md`,
-  `.markdown` and `.txt`, and `http(s)` URLs.
+  `.markdown` and `.txt` files and `http(s)` URLs.
 - **`search` does not re-check its results against their sources.**
   `fetch_chunk` and `verify_citation` are the steps that check.
 - **Hybrid search cannot return "nothing found",** and dense search does not as
@@ -61,7 +61,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   stamp (0 if it predates the stamp) and does not repair it.
 - **Cross-store writes are not atomic.** SQLite and the vector store share no
   transaction. The write order is chunk, embed, write the manifest (once), add
-  the new vectors, delete the previous document's vectors, commit SQLite last.
+  the new vectors, delete the previous document's vectors, commit SQLite last, so
   SQLite is never ahead of the vector store, and a document never has zero
   vectors mid-write.
   - A vector store *behind* SQLite is silent: the indexer skips the document as
@@ -69,8 +69,8 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   - A crash can leave vectors under a document ID SQLite never recorded. These
     orphans are loud: `Retriever.search` raises `RetrievalError` for any query
     that ranks one, not only queries about that document. Prune sweeps iterate
-    SQLite, so they cannot reach them. Recovery is deleting and rebuilding the
-    collection. Closing the gap needs a two-phase commit that
+    SQLite, so they cannot reach the orphans, and recovery is deleting and
+    rebuilding the collection. Closing the gap needs a two-phase commit that
     `MetadataStoreProtocol` does not expose.
   - The indexer logs a mismatch between vectors deleted and chunks deleted as a
     warning rather than raising it, because a BM25-to-dense upgrade legitimately
@@ -83,7 +83,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   (`DEFAULT_MAX_BYTES`); nothing caps file count or total bytes for a directory
   run.
 - **groundkit does not strip a UTF-8 BOM.** The first chunk, and citations resolved from
-  it, contain U+FEFF. Offsets stay correct. Cosmetic.
+  it, contain U+FEFF. This is cosmetic, because offsets stay correct.
 - **The chunker silently overwrites a `source` key in `Document.metadata`.**
   It writes `document.source` over it, by design, so a read-back-and-
   re-ingest round trip does not error. A caller who stores their own `source`
@@ -152,7 +152,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   restore from the `.sqlite3` alone cannot verify a `snapshot` citation.
 - **On Windows the snapshot symlink guard is a no-op.** `O_NOFOLLOW` does not
   exist there, so `utils/path_safety.py` uses `0` and nothing follows or refuses
-  a symlinked snapshot path. Both regression tests skip on win32. CI runs Linux.
+  a symlinked snapshot path. Both regression tests skip on win32, and CI runs Linux.
 - **An `extracted` citation resolves only if its recorded extractor is installed.**
   A build with neither the `pdf` nor the `html` extra refuses every `extracted`
   citation, failing closed (ADR-0016 decision 2). `snapshot` citations resolve
@@ -238,7 +238,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   depth-10 fused list can rank first at depth 50. The response metadata records
   the input depth.
 - **The two vector stores diverge on zero-magnitude vectors.** LanceDB cosine
-  search omits them; `InMemoryVectorStore` returns them at score 0.0. Real
+  search omits them, while `InMemoryVectorStore` returns them at score 0.0. Real
   embedding models do not emit them.
 - **Two byte-identical chunks tie in insertion order.** BM25 breaks ties by
   `content_hash`, which identical chunks share, and no content-derived key can
@@ -259,7 +259,7 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   that, and groundkit deliberately does not add one, because the expected text is always
   available to compare byte for byte.
 - **A verified citation checks the passage against its source.** It does not
-  check that the passage supports an AI's answer. The advisory judge (see
+  check that the passage supports an AI's answer, and the advisory judge (see
   "LLM features") is the only check on that.
 
 ## Service and network exposure

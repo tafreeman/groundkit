@@ -10,8 +10,8 @@ process's standard input and output and is how most desktop AI clients expect a 
 tool to communicate. `grk serve` exposes the same four operations over **streamable
 HTTP** and also mirrors them as a **REST** API for callers that do not want to use
 MCP. The target is that `grk ingest ./docs && grk serve-mcp` connects from Claude
-Desktop or Claude Code with configuration someone else could follow. This page is that
-configuration.
+Desktop or Claude Code with configuration someone else could follow, and this page is
+that configuration.
 
 ## Prerequisites
 
@@ -45,7 +45,7 @@ mode or for reranking. For dense or hybrid search, do both of these steps:
 2. Add `--dense` to the `serve-mcp` or `serve` arguments, with the same `--embed-*`
    flags you used for the ingest.
 
-For reranking, install the `rerank` extra and add `--rerank`.
+For reranking, install the `rerank` extra and add `--rerank` to the same arguments.
 
 ## Claude Desktop
 
@@ -95,8 +95,8 @@ Add a `groundkit` entry to `mcpServers`:
     - **`uv tool install groundkit` or a system-wide `pip install`:** bare `grk` is
       fine, since those put it on a PATH the client inherits.
 
-    Check with `which grk` or `Get-Command grk`. If that prints nothing, you need the
-    absolute path.
+    Check with `which grk` or `Get-Command grk`, and if that prints nothing, you need
+    the absolute path.
 
 **Use absolute paths for the arguments too.** Claude Desktop launches the server with
 a working directory of its own choosing, so a relative `--index-dir .groundkit`

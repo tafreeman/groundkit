@@ -149,8 +149,8 @@ embedding path in row 2.
 - Every fetch is checked immediately before the request, not once at construction (DNS can
   change in between), via `ensure_safe_endpoint(..., allow_private_endpoint=False)`.
   Unlike `OllamaEmbedder`, `UrlLoader` has no private-endpoint exception.
-- Redirects are refused rather than followed.
-- A URL with userinfo (`user:pass@host`) is refused before the fetch.
+- Redirects are refused rather than followed, and a URL with userinfo
+  (`user:pass@host`) is refused before the fetch.
 - A URL whose query string has a credential-shaped parameter name (`token`, `key`,
   `secret`, `password` and the rest of `url_safety.CREDENTIAL_QUERY_PARAMS`) is refused,
   not redacted: `documents.source` is `TEXT UNIQUE NOT NULL`, and redacting the query
@@ -168,7 +168,7 @@ embedding-egress path and stated in [Security](../security.md).
 - **File ingestion never fetches.** `FileLoader.load` reads from disk inside an
   `allowed_base_dir` containment check and opens no socket.
 - **The index is local files.** SQLite metadata and the LanceDB table are written to
-  `index_dir`. The persistence layer opens no socket.
+  `index_dir`, and the persistence layer opens no socket.
 - **The retrieval path is pure.** BM25 scoring, RRF fusion and citation resolution are
   deterministic in-process code with no I/O beyond the store.
 - **Logging never carries content.** SPEC.md §3: document content and queries are never
@@ -183,11 +183,12 @@ The REST and MCP surfaces are read-only with no mutating operation on either tra
   index means no text leaves the machine, and you do not have to maintain that: it is what
   happens if you change nothing.
 - **Using a cloud embedding provider?** Assume the provider sees everything you index and
-  search for. Check `base_url` as carefully as you check `provider`.
-- **Air-gapped?** Everything works except the first cross-encoder model load. Pre-seed the
-  model cache and the `rerank` extra runs offline too.
+  search for, and check `base_url` as carefully as you check `provider`, because the URL
+  decides where the text goes.
+- **Air-gapped?** Everything works except the first cross-encoder model load, so pre-seed
+  the model cache and the `rerank` extra runs offline too.
 - **Using a cloud chat provider with `grk answer`?** The pattern pass covers structural
-  identifiers, not meaning. The provider still sees the substance of retrieved content,
+  identifiers, not meaning, so the provider still sees the substance of retrieved content,
   your questions and every person name in them. Redaction narrows what crosses the
   boundary; it does not make cloud synthesis private.
 - **Ingesting a URL?** The fetch is guarded (SSRF checks, refused redirects, refused

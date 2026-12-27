@@ -19,13 +19,12 @@ restarts, citation-resolving search, the REST and MCP servers, the eval harness 
 `grk` command-line interface. It installs `pydantic`, `httpx`, `fastapi`, `uvicorn`,
 `mcp` (the SDK for the Model Context Protocol, see
 [MCP clients](../guides/mcp-clients.md)) and `opentelemetry-api`, which provides tracing
-hooks that stay inactive until you configure a destination. The base installation needs
-no credentials.
+hooks that stay inactive until you configure a destination.
 
 ## From a clone
 
-Use a clone to develop against groundkit (see
-[Development install](#development-install)).
+Use a clone if you want to change groundkit itself, and see
+[Development install](#development-install) for the checks to run on your changes.
 
 ```bash
 git clone https://github.com/tafreeman/groundkit
