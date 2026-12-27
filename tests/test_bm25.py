@@ -215,6 +215,53 @@ class TestBM25Index:
 
         assert forward_ids == backward_ids == ["alpha", "beta"]
 
+    @pytest.mark.parametrize("top_k", [0, -1, -10])
+    def test_non_positive_top_k_returns_empty_list(
+        self, sample_chunks: list[Chunk], top_k: int
+    ) -> None:
+        index = BM25Index()
+        index.index_chunks(sample_chunks)
+
+        assert index.search("python", top_k=top_k) == []
+
+    def test_duplicate_query_terms_accumulate_identically_to_okapi_bm25(self) -> None:
+        """Duplicate query terms must contribute once per occurrence in query order."""
+        index = BM25Index()
+        index.index_chunks(_reference_chunks())
+
+        results = index.search("apple apple cherry", top_k=5)
+        expected_long = (
+            math.log(8 / 5) * 40 / 49 + math.log(8 / 5) * 40 / 49 + math.log(8 / 3) * 40 / 27
+        )
+        expected_short = math.log(8 / 5) * 160 / 103 + math.log(8 / 5) * 160 / 103
+
+        assert [chunk.chunk_id for chunk, _ in results] == ["long", "short"]
+        assert results[0][1] == expected_long
+        assert results[1][1] == expected_short
+
+    def test_byte_identical_chunks_preserve_insertion_order_including_truncation(self) -> None:
+        """Byte-identical chunks share score and content_hash, falling back to doc_idx."""
+        twins = [_make_chunk("quorum twin", chunk_id=f"twin-{i}", chunk_index=i) for i in range(4)]
+        index = BM25Index()
+        index.index_chunks(twins)
+
+        full = index.search("quorum", top_k=4)
+        truncated = index.search("quorum", top_k=2)
+
+        assert [chunk.chunk_id for chunk, _ in full] == ["twin-0", "twin-1", "twin-2", "twin-3"]
+        assert [chunk.chunk_id for chunk, _ in truncated] == ["twin-0", "twin-1"]
+        assert len({score for _, score in full}) == 1
+
+    def test_empty_token_chunks_do_not_divide_by_zero(self) -> None:
+        """Indexing only punctuation/whitespace chunks leaves avg_doc_length at 0.0 safely."""
+        index = BM25Index()
+        index.index_chunks(
+            [_make_chunk("   ", chunk_id="c0"), _make_chunk("!!! ...", chunk_id="c1")]
+        )
+
+        assert index.size == 2
+        assert index.search("anything", top_k=5) == []
+
 
 # Reference values, worked by hand from the Okapi BM25 formula with k1=1.5 and
 # b=0.75:

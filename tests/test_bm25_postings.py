@@ -23,6 +23,7 @@ Async methods are driven with ``asyncio.run()`` inside sync test functions
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Final
@@ -32,7 +33,7 @@ import pytest
 from groundkit.contracts import Chunk
 from groundkit.evals.corpus import load_judgments
 from groundkit.evals.runner import EVAL_CHUNKING_CONFIG
-from groundkit.index.bm25 import BM25Index, _tokenize
+from groundkit.index.bm25 import _IDF_SMOOTHING, BM25Index, _tokenize
 from groundkit.index.metadata import SQLiteMetadataStore
 from groundkit.indexer import Indexer
 from groundkit.ingestion.loaders import FileLoader
@@ -74,30 +75,59 @@ def _make_chunk(
 
 
 def _full_scan(index: BM25Index, query: str, *, top_k: int) -> list[tuple[Chunk, float]]:
-    """``BM25Index.search`` as it read before GK-018: score every chunk, then rank.
+    """Independent whole-corpus Okapi BM25 reference implementation.
 
-    A deliberate transcription of the pre-fix loop rather than a call back
-    into the class, so the equivalence assertions compare the new candidate
-    walk against something a postings bug cannot also narrow.
-
-    Everything *after* the loop -- the ``score > 0.0`` filter, the
-    negated-score plus ``content_hash`` sort key, the ``top_k`` slice -- is
-    character-identical to the live implementation on purpose. What GK-018
-    changed is candidate *selection*; re-deriving the ranking here would pin
-    this file's arithmetic instead of the module's.
+    Computes scores directly from ``index._chunks`` without touching
+    ``_postings``, ``_doc_norms``, or ``_doc_freqs``, so equivalence
+    assertions compare term-at-a-time postings scoring against an independent
+    full-corpus scan that a postings or norm bug cannot share.
     """
+    if top_k <= 0 or index.size == 0:
+        return []
     query_tokens = _tokenize(query)
-    if not query_tokens or index.size == 0:
+    if not query_tokens:
+        return []
+
+    chunks = index._chunks
+    n_docs = len(chunks)
+    k1 = index._k1
+    b = index._b
+
+    doc_term_freqs: list[Counter[str]] = []
+    doc_lengths: list[int] = []
+    doc_freqs: Counter[str] = Counter()
+    for chunk in chunks:
+        tokens = _tokenize(chunk.content)
+        doc_lengths.append(len(tokens))
+        tf_counts = Counter(tokens)
+        doc_term_freqs.append(tf_counts)
+        for term in tf_counts:
+            doc_freqs[term] += 1
+
+    avg_doc_length = sum(doc_lengths) / n_docs
+    if avg_doc_length == 0.0:
         return []
 
     scored: list[tuple[float, int]] = []
-    for doc_idx in range(index.size):
-        score = index._score_document(query_tokens, doc_idx)
+    for doc_idx in range(n_docs):
+        score = 0.0
+        doc_length = doc_lengths[doc_idx]
+        term_freqs = doc_term_freqs[doc_idx]
+        for token in query_tokens:
+            term_frequency = term_freqs.get(token)
+            if term_frequency is None:
+                continue
+            doc_frequency = doc_freqs.get(token, 0)
+            idf = math.log((n_docs - doc_frequency + 0.5) / (doc_frequency + 0.5) + _IDF_SMOOTHING)
+            tf_norm = (term_frequency * (k1 + 1.0)) / (
+                term_frequency + k1 * (1.0 - b + b * doc_length / avg_doc_length)
+            )
+            score += idf * tf_norm
         if score > 0.0:
             scored.append((score, doc_idx))
 
-    scored.sort(key=lambda pair: (-pair[0], index._tie_keys[pair[1]]))
-    return [(index._chunks[doc_idx], score) for score, doc_idx in scored[:top_k]]
+    scored.sort(key=lambda pair: (-pair[0], chunks[pair[1]].content_hash, pair[1]))
+    return [(chunks[doc_idx], score) for score, doc_idx in scored[:top_k]]
 
 
 def _assert_identical(
@@ -130,24 +160,20 @@ def _assert_identical(
         )
 
 
-class _RecordingBM25Index(BM25Index):
-    """A :class:`BM25Index` that records which chunk indices ``search`` scored.
+class _RecordingPostingsDict(dict[str, list[tuple[int, int]]]):
+    """A ``dict`` spy for ``_postings`` that records chunk indices touched by ``search``."""
 
-    Subclassed rather than monkeypatched onto the class object, which
-    ``tests/test_retrieval.py`` already does for an unrelated property
-    (which thread the scoring runs on); two patches of one method are a
-    collision waiting to happen and an instance attribute is not.
-    """
+    def __init__(self, initial: dict[str, list[tuple[int, int]]]) -> None:
+        super().__init__(initial)
+        self.touched_indices: set[int] = set()
 
-    scored_indices: list[int]
-
-    def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
-        super().__init__(k1=k1, b=b)
-        self.scored_indices = []
-
-    def _score_document(self, query_tokens: list[str], doc_idx: int) -> float:
-        self.scored_indices.append(doc_idx)
-        return super()._score_document(query_tokens, doc_idx)
+    def get(  # type: ignore[override]
+        self, key: str, default: tuple[tuple[int, int], ...] = ()
+    ) -> list[tuple[int, int]] | tuple[tuple[int, int], ...]:
+        postings = super().get(key, default)
+        for doc_idx, _ in postings:
+            self.touched_indices.add(doc_idx)
+        return postings
 
 
 def _selective_query(chunks: list[Chunk]) -> str:
@@ -257,16 +283,18 @@ class TestPostingsEquivalence:
     def test_search_scores_only_the_chunks_holding_a_query_term(
         self, corpus_chunks: list[Chunk]
     ) -> None:
-        """The defect itself: which chunks ``search`` scores.
+        """The defect itself: which chunks ``search`` touches.
 
         Equivalence alone cannot see GK-018 -- the pre-fix code was
         score-equivalent to the fixed code by construction, that being the
         entire point. What distinguishes them is the *work*: this asserts the
-        exact set of chunk indices handed to ``_score_document``, which before
+        exact set of chunk indices reached through ``_postings``, which before
         the postings map was every chunk in the corpus.
         """
-        index = _RecordingBM25Index()
+        index = BM25Index()
         index.index_chunks(corpus_chunks)
+        spy = _RecordingPostingsDict(index._postings)
+        index._postings = spy
 
         query = _selective_query(corpus_chunks)
         query_terms = set(_tokenize(query))
@@ -283,37 +311,41 @@ class TestPostingsEquivalence:
 
         index.search(query, top_k=len(corpus_chunks))
 
-        # List equality, not set equality: it pins the ascending walk order
-        # the stable sort's insertion-order fallback depends on, as well as
-        # membership.
-        assert index.scored_indices == expected_candidates, (
-            f"{query!r} scored {len(index.scored_indices)} of {len(corpus_chunks)} chunks; "
-            f"only the {len(expected_candidates)} holding a query term may be scored, "
-            "in ascending index order"
+        assert sorted(spy.touched_indices) == expected_candidates, (
+            f"{query!r} touched {len(spy.touched_indices)} of {len(corpus_chunks)} chunks; "
+            f"only the {len(expected_candidates)} holding a query term may be scored"
         )
 
     def test_postings_agree_with_the_document_frequency_counter(
-        self, corpus_index: BM25Index
+        self, corpus_index: BM25Index, corpus_chunks: list[Chunk]
     ) -> None:
-        """``len(postings[term]) == doc_freqs[term]``, and each list is a sorted set.
+        """``len(postings[term]) == doc_freqs[term]`` and each list holds ``(doc_idx, tf)``.
 
-        Both are written from one first-sighting branch in ``index_chunks``,
-        so they cannot disagree about which chunks hold a term unless that
-        branch is split -- at which point IDF and candidate selection would be
-        answering the same question differently. The sorted/duplicate-free
-        shape is the property ``search`` leans on for its walk order.
+        Both are written from the same per-unique-term loop in ``index_chunks``,
+        so they cannot disagree about which chunks hold a term. Each postings
+        list holds strictly ascending, duplicate-free ``doc_idx`` values paired
+        with positive term frequencies, and per-chunk term dicts are not retained.
         """
         assert corpus_index._postings, "the golden corpus produced no postings at all"
+        assert not hasattr(corpus_index, "_doc_term_freqs")
         assert set(corpus_index._postings) == set(corpus_index._doc_freqs)
 
+        chunk_token_counts = [Counter(_tokenize(chunk.content)) for chunk in corpus_chunks]
         for term, postings in corpus_index._postings.items():
-            assert postings == sorted(set(postings)), (
+            doc_indices = [doc_idx for doc_idx, _ in postings]
+            assert doc_indices == sorted(set(doc_indices)), (
                 f"postings for {term!r} are not strictly ascending and duplicate-free: {postings}"
             )
             assert len(postings) == corpus_index._doc_freqs[term], (
                 f"postings for {term!r} name {len(postings)} chunks but the document-frequency "
                 f"counter says {corpus_index._doc_freqs[term]}"
             )
+            for doc_idx, tf in postings:
+                assert tf >= 1
+                assert tf == chunk_token_counts[doc_idx][term], (
+                    f"posting ({doc_idx}, {tf}) for {term!r} disagrees with chunk tf "
+                    f"{chunk_token_counts[doc_idx][term]}"
+                )
 
     def test_dropping_one_posting_changes_the_result_list(self) -> None:
         """The equivalence comparison above has teeth.
@@ -339,7 +371,10 @@ class TestPostingsEquivalence:
 
         positions = {chunk.chunk_id: doc_idx for doc_idx, chunk in enumerate(chunks)}
         dropped_id = intact[-1][0].chunk_id  # the tail entry, where the quiet bug hides
-        index._postings["shared"].remove(positions[dropped_id])
+        dropped_idx = positions[dropped_id]
+        index._postings["shared"] = [
+            (doc_idx, tf) for doc_idx, tf in index._postings["shared"] if doc_idx != dropped_idx
+        ]
 
         sabotaged = index.search("shared", top_k=top_k)
 
