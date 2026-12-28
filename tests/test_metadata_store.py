@@ -20,6 +20,7 @@ import pytest
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
 from groundkit.index.metadata import (
+    _SQLITE_IN_CHUNK_SIZE,
     APPLICATION_ID,
     BUSY_TIMEOUT_MS,
     SCHEMA_VERSION,
@@ -1774,5 +1775,115 @@ def test_replace_documents_empty_is_noop_and_legacy_is_refused(tmp_path: Path) -
                 await legacy.replace_documents([])
         finally:
             await legacy.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_deletes_batch_with_single_generation_bump_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    """delete_documents removes multiple documents/chunks in one commit and deduplicates IDs."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            assert isinstance(store, BatchMetadataStoreProtocol)
+            await store.replace_documents(
+                [
+                    DocumentReplacement(
+                        source="/a.md",
+                        document_id="doc-a",
+                        content_hash="h-a",
+                        chunks=[
+                            _make_chunk("c-a-1", "doc-a", "alpha-1", chunk_index=0),
+                            _make_chunk("c-a-2", "doc-a", "alpha-2", chunk_index=1),
+                        ],
+                    ),
+                    DocumentReplacement(
+                        source="/b.md",
+                        document_id="doc-b",
+                        content_hash="h-b",
+                        chunks=[_make_chunk("c-b-1", "doc-b", "beta-1")],
+                    ),
+                    DocumentReplacement(
+                        source="/c.md",
+                        document_id="doc-c",
+                        content_hash="h-c",
+                        chunks=[_make_chunk("c-c-1", "doc-c", "gamma-1")],
+                    ),
+                ]
+            )
+            gen_before = await store.get_generation()
+            assert gen_before is not None
+
+            deleted_chunks = await store.delete_documents(["doc-a", "doc-b", "doc-a", "missing"])
+            assert deleted_chunks == 3
+            assert await store.get_generation() == gen_before + 1
+            assert await store.get_document_sources() == {"doc-c": "/c.md"}
+            assert [c.chunk_id for c in await store.get_chunks()] == ["c-c-1"]
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_empty_is_noop_without_generation_bump(tmp_path: Path) -> None:
+    """delete_documents([]) returns 0 and does not bump generation."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            gen_before = await store.get_generation()
+            assert await store.delete_documents([]) == 0
+            assert await store.get_generation() == gen_before
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_chunks_above_sqlite_in_chunk_size_in_one_transaction(
+    tmp_path: Path,
+) -> None:
+    """delete_documents handles > _SQLITE_IN_CHUNK_SIZE IDs in one _run call and one commit."""
+    total_docs = _SQLITE_IN_CHUNK_SIZE + 75
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            replacements = [
+                DocumentReplacement(
+                    source=f"/doc_{i:04d}.md",
+                    document_id=f"doc-{i:04d}",
+                    content_hash=f"hash-{i:04d}",
+                    chunks=[_make_chunk(f"chunk-{i:04d}", f"doc-{i:04d}", f"body {i}")],
+                )
+                for i in range(total_docs)
+            ]
+            await store.replace_documents(replacements)
+            gen_before = await store.get_generation()
+            assert gen_before is not None
+
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            # Delete all except the last 10 documents, plus duplicates to exercise deduplication.
+            to_delete = [f"doc-{i:04d}" for i in range(total_docs - 10)] + ["doc-0000", "doc-0001"]
+            deleted_chunks = await store.delete_documents(to_delete)
+
+            assert deleted_chunks == total_docs - 10
+            assert run_calls == 1
+            store._run = orig_run  # type: ignore[method-assign]
+            assert await store.get_generation() == gen_before + 1
+            assert await store.count_documents() == 10
+            assert await store.count_chunks() == 10
+        finally:
+            await store.close()
 
     asyncio.run(run())
