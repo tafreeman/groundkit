@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, TypeVar
@@ -43,6 +43,11 @@ from groundkit.utils.path_safety import ensure_within_base
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+#: Conservative per-statement bind-parameter cap for ``WHERE document_id IN (...)``.
+#: Keeps every query below SQLite's historical 999-parameter default while still
+#: executing all chunks inside a single locked worker-thread call.
+_SQLITE_IN_CHUNK_SIZE: Final[int] = 900
 
 #: Allowed characters for a collection name: ASCII letters, digits, and the
 #: conservative separators ``-``, ``_``, ``.``. The character class alone
@@ -613,6 +618,52 @@ class SQLiteMetadataStore:
             if row is None:
                 return None
             return DocumentRecord(source=str(row[0]), source_class=row[1], extractor=row[2])
+
+        return await self._run(_op)
+
+    async def get_document_records_by_ids(
+        self, document_ids: Iterable[str]
+    ) -> dict[str, DocumentRecord]:
+        """Return ``{document_id: DocumentRecord}`` for the requested IDs in one batch.
+
+        Deduplicates ``document_ids`` preserving first-seen order and chunks the
+        SQL ``IN`` clause by :data:`_SQLITE_IN_CHUNK_SIZE` so arbitrarily large
+        batches stay within SQLite bind-parameter limits, all inside a single
+        :meth:`_run` lock acquisition and worker-thread dispatch.
+
+        Absent IDs are omitted from the returned mapping rather than raising,
+        preserving the same fail-closed contract as :meth:`get_document_record`.
+
+        Args:
+            document_ids: Document identifiers to resolve.
+
+        Raises:
+            StorageError: This store predates the ``source_class``/
+                ``extractor`` columns (schema v3, ADR-0016), or a backend
+                failure occurs.
+        """
+        self._require_source_class_capable("read document records")
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return {}
+
+        def _op() -> dict[str, DocumentRecord]:
+            records: dict[str, DocumentRecord] = {}
+            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+                batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(batch))
+                # Safe: ``placeholders`` is strictly a comma-separated sequence of
+                # ``?`` parameter markers; all IDs are passed as bound parameters.
+                query = (
+                    "SELECT document_id, source, source_class, extractor "  # noqa: S608
+                    f"FROM documents WHERE document_id IN ({placeholders})"
+                )
+                cur = self._conn.execute(query, batch)
+                for row in cur.fetchall():
+                    records[str(row[0])] = DocumentRecord(
+                        source=str(row[1]), source_class=row[2], extractor=row[3]
+                    )
+            return records
 
         return await self._run(_op)
 
