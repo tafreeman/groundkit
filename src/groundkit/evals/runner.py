@@ -95,6 +95,7 @@ from groundkit.evals.scoring import _percentile as _percentile
 from groundkit.evals.synthesis_eval import run_synthesis_eval
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.metadata import SQLiteMetadataStore
+from groundkit.index.protocols import BatchVectorStoreProtocol
 from groundkit.indexer import Indexer
 from groundkit.ingestion.loaders import FileLoader
 from groundkit.providers.embeddings import INMEMORY_PROVIDER
@@ -1096,6 +1097,16 @@ async def _purge_eval_vectors(
             exc,
         )
         return
+
+    if not document_ids:
+        return
+
+    if isinstance(vector_store, BatchVectorStoreProtocol):
+        try:
+            await vector_store.delete_many(document_ids)
+            return
+        except GroundkitError:
+            pass
 
     failed: list[str] = []
     for document_id in document_ids:

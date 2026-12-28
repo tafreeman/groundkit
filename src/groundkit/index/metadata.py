@@ -985,6 +985,57 @@ class SQLiteMetadataStore:
 
         return await self._run(_op)
 
+    async def delete_documents(self, document_ids: list[str]) -> int:
+        """Delete multiple documents and their chunks in one transaction.
+
+        Implements :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol`:
+        deduplicates ``document_ids``, chunks SQL ``IN`` clauses by
+        :data:`_SQLITE_IN_CHUNK_SIZE`, and executes all deletes inside a single
+        :meth:`_run` call with one generation bump and one ``commit()``.
+
+        Args:
+            document_ids: Document identifiers to delete. An empty list is a
+                no-op returning ``0`` (no generation bump, no commit).
+
+        Returns:
+            The total number of chunks deleted across all matched documents.
+
+        Raises:
+            StorageError: On a backend failure.
+        """
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return 0
+
+        def _op() -> int:
+            total_chunks = 0
+            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+                batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(batch))
+                # Safe: ``placeholders`` is strictly a comma-separated sequence of
+                # ``?`` parameter markers; all IDs are passed as bound parameters.
+                count_query = (
+                    "SELECT COUNT(*) FROM chunks "  # noqa: S608
+                    f"WHERE document_id IN ({placeholders})"
+                )
+                cur = self._conn.execute(count_query, batch)
+                total_chunks += int(cur.fetchone()[0])
+                delete_chunks_query = (
+                    "DELETE FROM chunks "  # noqa: S608
+                    f"WHERE document_id IN ({placeholders})"
+                )
+                self._conn.execute(delete_chunks_query, batch)
+                delete_docs_query = (
+                    "DELETE FROM documents "  # noqa: S608
+                    f"WHERE document_id IN ({placeholders})"
+                )
+                self._conn.execute(delete_docs_query, batch)
+            self._bump_generation()
+            self._conn.commit()
+            return total_chunks
+
+        return await self._run(_op)
+
     async def write_manifest(self, identity: EmbeddingIdentity) -> None:
         """Write the collection's embedding-identity manifest, once (ADR-0004).
 

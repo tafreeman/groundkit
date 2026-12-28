@@ -1040,8 +1040,7 @@ class Indexer:
         current = await asyncio.to_thread(_current_sources)
         sources = await self._store.get_document_sources()
 
-        pruned = 0
-        vectors_deleted = 0
+        missing_ids: list[str] = []
         for document_id, source in sources.items():
             # A URL is never part of a directory walk, so it is never
             # "missing" from one. It must be skipped before is_within_base:
@@ -1055,10 +1054,38 @@ class Indexer:
                 continue
             if await asyncio.to_thread(os.path.exists, source):
                 continue
-            _, vectors = await self._delete_document_everywhere(document_id)
-            pruned += 1
-            vectors_deleted += vectors
-        return pruned, vectors_deleted
+            missing_ids.append(document_id)
+
+        if not missing_ids:
+            return 0, 0
+
+        vector_store = self._vector_store
+        vectors_deleted = 0
+        if vector_store is not None:
+            vectors_deleted = await _delete_vectors(vector_store, missing_ids)
+
+        if isinstance(self._store, BatchMetadataStoreProtocol):
+            chunks_deleted = await self._store.delete_documents(missing_ids)
+        else:
+            chunks_deleted = 0
+            for document_id in missing_ids:
+                chunks_deleted += await self._store.delete_document(document_id)
+
+        if vector_store is not None and vectors_deleted != chunks_deleted:
+            logger.warning(
+                "Delete count mismatch while pruning %d missing documents: "
+                "dense store removed %d vectors, SQLite removed %d chunks. "
+                "Benign when documents predate the dense path (they never had "
+                "vectors); otherwise the two stores had already drifted.",
+                len(missing_ids),
+                vectors_deleted,
+                chunks_deleted,
+            )
+
+        for document_id in missing_ids:
+            await self._remove_snapshot(document_id)
+
+        return len(missing_ids), vectors_deleted
 
     async def _prepare_source(self, source: str) -> _PreparedSource:
         """Load, hash-compare, prune emptied source, and chunk off the event loop."""
@@ -1210,13 +1237,12 @@ class Indexer:
             comparable = source
         else:
             comparable = await asyncio.to_thread(os.path.realpath, source)
-        sources = await self._store.get_document_sources()
-        for document_id, stored_source in sources.items():
-            if stored_source == comparable:
-                _, vectors_deleted = await self._delete_document_everywhere(document_id)
-                logger.info("Emptied source, pruning stored document: %s", source)
-                return 1, vectors_deleted
-        return 0, 0
+        document_id = await self._store.get_document_id(comparable)
+        if document_id is None:
+            return 0, 0
+        _, vectors_deleted = await self._delete_document_everywhere(document_id)
+        logger.info("Emptied source, pruning stored document: %s", source)
+        return 1, vectors_deleted
 
 
 def _partition_by_chunk_budget(

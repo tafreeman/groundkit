@@ -19,19 +19,21 @@ import pytest
 
 from groundkit.config import ChunkingConfig, RetrievalConfig
 from groundkit.contracts import Chunk, Document, RetrievalResult
-from groundkit.errors import ChatError, ConfigurationError, EvalError, GroundkitError
+from groundkit.errors import ChatError, ConfigurationError, EvalError, GroundkitError, StorageError
 from groundkit.evals import scoring as scoring_module
 from groundkit.evals.delta import derive_stage_deltas
 from groundkit.evals.runner import (
     EVAL_CHUNKING_CONFIG,
     MIN_EVAL_TOP_K,
     _percentile,
+    _purge_eval_vectors,
     run_eval,
     write_report,
 )
 from groundkit.evals.schema import EvalReport, MetricSet, RunConfig, RunMetadata, StageResult
 from groundkit.index.dense import InMemoryVectorStore
-from groundkit.index.protocols import VectorStoreProtocol
+from groundkit.index.metadata import SQLiteMetadataStore
+from groundkit.index.protocols import BatchVectorStoreProtocol, VectorStoreProtocol
 from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.providers.embeddings import InMemoryEmbedder
 from groundkit.providers.judge import FaithfulnessJudge
@@ -1303,3 +1305,153 @@ class TestSynthesisPass:
         assert report.synthesis.unfaithful_count == 0
         assert report.synthesis.judge_error_count == 0
         assert report.synthesis.judge_provider == "runner-scripted"
+
+
+class TestPurgeEvalVectorsBatching:
+    """``_purge_eval_vectors`` batches via ``delete_many`` with best-effort fallback."""
+
+    def test_uses_delete_many_once_for_batch_vector_store(self, tmp_path: Path) -> None:
+        async def run() -> None:
+            mstore = await SQLiteMetadataStore.open(tmp_path, "eval")
+            vstore = InMemoryVectorStore()
+            delete_many_calls: list[list[str]] = []
+            delete_calls: list[str] = []
+            orig_delete_many = vstore.delete_many
+            orig_delete = vstore.delete
+
+            async def _track_many(document_ids: list[str]) -> int:
+                delete_many_calls.append(list(document_ids))
+                return await orig_delete_many(document_ids)
+
+            async def _track_one(document_id: str) -> int:
+                delete_calls.append(document_id)
+                return await orig_delete(document_id)
+
+            vstore.delete_many = _track_many  # type: ignore[method-assign]
+            vstore.delete = _track_one  # type: ignore[method-assign]
+            try:
+                # Empty store -> no delete calls at all.
+                await _purge_eval_vectors(vstore, mstore)
+                assert delete_many_calls == []
+                assert delete_calls == []
+
+                for i in range(3):
+                    doc_id = f"doc-{i}"
+                    chunk = Chunk(
+                        chunk_id=f"c-{i}",
+                        document_id=doc_id,
+                        content=f"content {i}",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=9,
+                    )
+                    await mstore.replace_document(f"/f{i}.md", doc_id, f"dh-{i}", [chunk])
+                    await vstore.add([chunk], [[1.0, 0.0, 0.0, 0.0]])
+
+                await _purge_eval_vectors(vstore, mstore)
+                assert len(delete_many_calls) == 1
+                assert set(delete_many_calls[0]) == {"doc-0", "doc-1", "doc-2"}
+                assert delete_calls == []
+                assert await vstore.search([1.0, 0.0, 0.0, 0.0], top_k=10) == []
+            finally:
+                await mstore.close()
+
+        asyncio.run(run())
+
+    def test_falls_back_to_per_document_delete_when_delete_many_fails(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def run() -> None:
+            mstore = await SQLiteMetadataStore.open(tmp_path, "eval")
+            vstore = InMemoryVectorStore()
+            orig_delete = vstore.delete
+            per_doc_calls: list[str] = []
+
+            async def _failing_many(document_ids: list[str]) -> int:
+                assert document_ids
+                raise StorageError("batch delete unavailable")
+
+            async def _partial_delete(document_id: str) -> int:
+                per_doc_calls.append(document_id)
+                if document_id == "doc-1":
+                    raise StorageError("doc-1 locked")
+                return await orig_delete(document_id)
+
+            vstore.delete_many = _failing_many  # type: ignore[method-assign]
+            vstore.delete = _partial_delete  # type: ignore[method-assign]
+            try:
+                for i in range(3):
+                    doc_id = f"doc-{i}"
+                    chunk = Chunk(
+                        chunk_id=f"c-{i}",
+                        document_id=doc_id,
+                        content=f"content {i}",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=9,
+                    )
+                    await mstore.replace_document(f"/f{i}.md", doc_id, f"dh-{i}", [chunk])
+                    await vstore.add([chunk], [[1.0, 0.0, 0.0, 0.0]])
+
+                with caplog.at_level("WARNING", logger="groundkit.evals.runner"):
+                    await _purge_eval_vectors(vstore, mstore)
+
+                assert set(per_doc_calls) == {"doc-0", "doc-1", "doc-2"}
+                # doc-0 and doc-2 were purged; only doc-1 remains and is logged.
+                remaining = await vstore.search([1.0, 0.0, 0.0, 0.0], top_k=10)
+                assert [c.document_id for c, _ in remaining] == ["doc-1"]
+                assert "1 of 3 documents" in caplog.text
+                assert "doc-1" in caplog.text
+                assert "doc-0" not in caplog.text
+                assert "doc-2" not in caplog.text
+            finally:
+                await mstore.close()
+
+        asyncio.run(run())
+
+    def test_uses_per_document_delete_for_non_batch_vector_store(self, tmp_path: Path) -> None:
+        class _MinimalVectorStore:
+            def __init__(self) -> None:
+                self._inner = InMemoryVectorStore()
+                self.delete_calls: list[str] = []
+
+            async def add(self, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
+                await self._inner.add(chunks, embeddings)
+
+            async def search(
+                self,
+                query_embedding: list[float],
+                top_k: int = 5,
+                metadata_filter: dict[str, Any] | None = None,
+            ) -> list[tuple[Chunk, float]]:
+                return await self._inner.search(query_embedding, top_k, metadata_filter)
+
+            async def delete(self, document_id: str) -> int:
+                self.delete_calls.append(document_id)
+                return await self._inner.delete(document_id)
+
+        async def run() -> None:
+            mstore = await SQLiteMetadataStore.open(tmp_path, "eval")
+            vstore = _MinimalVectorStore()
+            assert not isinstance(vstore, BatchVectorStoreProtocol)
+            try:
+                for i in range(2):
+                    doc_id = f"doc-{i}"
+                    chunk = Chunk(
+                        chunk_id=f"c-{i}",
+                        document_id=doc_id,
+                        content=f"content {i}",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=9,
+                    )
+                    await mstore.replace_document(f"/f{i}.md", doc_id, f"dh-{i}", [chunk])
+                    await vstore.add([chunk], [[1.0, 0.0, 0.0, 0.0]])
+
+                await _purge_eval_vectors(vstore, mstore)
+                assert set(vstore.delete_calls) == {"doc-0", "doc-1"}
+                assert await vstore.search([1.0, 0.0, 0.0, 0.0], top_k=10) == []
+            finally:
+                await mstore.close()
+
+        asyncio.run(run())

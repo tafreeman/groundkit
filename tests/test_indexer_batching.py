@@ -608,3 +608,340 @@ def test_one_unreadable_file_does_not_stop_later_waves(tmp_path: Path) -> None:
             await store.close()
 
     asyncio.run(run())
+
+
+def test_prune_missing_batches_vector_and_metadata_deletes_and_removes_snapshots(
+    tmp_path: Path,
+) -> None:
+    """_prune_missing uses one delete_many, one delete_documents commit, and cleans snapshots."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+    for i in range(6):
+        (docs / f"doc_{i}.md").write_text(f"Document {i} body.", encoding="utf-8")
+
+    async def run() -> None:
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        vstore = InMemoryVectorStore()
+
+        delete_many_calls: list[list[str]] = []
+        delete_single_calls: list[str] = []
+        orig_delete_many = vstore.delete_many
+        orig_delete = vstore.delete
+
+        async def _tracking_delete_many(document_ids: list[str]) -> int:
+            delete_many_calls.append(list(document_ids))
+            return await orig_delete_many(document_ids)
+
+        async def _tracking_delete(document_id: str) -> int:
+            delete_single_calls.append(document_id)
+            return await orig_delete(document_id)
+
+        vstore.delete_many = _tracking_delete_many  # type: ignore[method-assign]
+        vstore.delete = _tracking_delete  # type: ignore[method-assign]
+
+        class _CountingMetadataStore(DelegatingMetadataStore):
+            def __init__(self, inner: SQLiteMetadataStore) -> None:
+                super().__init__(inner)
+                self.delete_documents_calls: list[list[str]] = []
+                self.delete_document_calls: list[str] = []
+
+            async def delete_documents(self, document_ids: list[str]) -> int:
+                self.delete_documents_calls.append(list(document_ids))
+                return await super().delete_documents(document_ids)
+
+            async def delete_document(self, document_id: str) -> int:
+                self.delete_document_calls.append(document_id)
+                return await super().delete_document(document_id)
+
+        store = _CountingMetadataStore(raw_store)
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=InMemoryEmbedder(dimensions=8),
+                vector_store=vstore,
+                snapshot_dir=snap_dir,
+            )
+            await indexer.index_directory(str(docs))
+
+            # Create snapshot files for the 4 docs we are about to delete.
+            deleted_ids: list[str] = []
+            snap_paths: list[Path] = []
+            for i in range(4):
+                p = docs / f"doc_{i}.md"
+                doc_id = await store.get_document_id(str(p.resolve()))
+                assert doc_id is not None
+                deleted_ids.append(doc_id)
+                sp = snapshots.snapshot_path_for(snap_dir, doc_id)
+                sp.write_text(f"snapshot {i}", encoding="utf-8")
+                snap_paths.append(sp)
+                p.unlink()
+
+            gen_before = await raw_store.get_generation()
+            assert gen_before is not None
+
+            report = await indexer.index_directory(str(docs))
+            assert report.documents_pruned == 4
+            assert report.vectors_deleted == 4
+            assert len(delete_many_calls) == 1
+            assert set(delete_many_calls[0]) == set(deleted_ids)
+            assert delete_single_calls == []
+            assert len(store.delete_documents_calls) == 1
+            assert set(store.delete_documents_calls[0]) == set(deleted_ids)
+            assert store.delete_document_calls == []
+            assert await raw_store.get_generation() == gen_before + 1
+            assert len(await store.get_document_sources()) == 2
+            assert len(await vstore.search([1.0] + [0.0] * 7, top_k=100)) == 2
+            assert all(not sp.exists() for sp in snap_paths)
+        finally:
+            await raw_store.close()
+
+    asyncio.run(run())
+
+
+def test_prune_missing_preserves_dense_first_ordering_on_vector_delete_failure(
+    tmp_path: Path,
+) -> None:
+    """Vector delete failure during _prune_missing leaves SQLite rows and snapshots for retry."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+    for i in range(3):
+        (docs / f"doc_{i}.md").write_text(f"Document {i} text.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        vstore = InMemoryVectorStore()
+        orig_delete_many = vstore.delete_many
+        fail_once = True
+
+        async def _flaky_delete_many(document_ids: list[str]) -> int:
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise StorageError("simulated dense delete outage")
+            return await orig_delete_many(document_ids)
+
+        vstore.delete_many = _flaky_delete_many  # type: ignore[method-assign]
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=InMemoryEmbedder(dimensions=8),
+                vector_store=vstore,
+                snapshot_dir=snap_dir,
+            )
+            await indexer.index_directory(str(docs))
+
+            p0 = docs / "doc_0.md"
+            p1 = docs / "doc_1.md"
+            id0 = await store.get_document_id(str(p0.resolve()))
+            id1 = await store.get_document_id(str(p1.resolve()))
+            assert id0 is not None and id1 is not None
+            snap0 = snapshots.snapshot_path_for(snap_dir, id0)
+            snap0.write_text("snap0", encoding="utf-8")
+            p0.unlink()
+            p1.unlink()
+
+            with pytest.raises(StorageError, match="simulated dense delete outage"):
+                await indexer.index_directory(str(docs))
+
+            # SQLite rows and snapshot survived the dense failure.
+            assert len(await store.get_document_sources()) == 3
+            assert snap0.exists()
+
+            # Retry completes cleanly.
+            retry = await indexer.index_directory(str(docs))
+            assert retry.documents_pruned == 2
+            assert retry.vectors_deleted == 2
+            assert len(await store.get_document_sources()) == 1
+            assert not snap0.exists()
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_prune_missing_falls_back_on_non_batch_stores_and_warns_on_count_mismatch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Minimal non-batch stores use delete / delete_document fallbacks and log mismatch warnings."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(3):
+        (docs / f"doc_{i}.md").write_text(f"Body {i}.", encoding="utf-8")
+
+    class _MinimalMetadataStore(RefusingMetadataStore):
+        def __init__(self) -> None:
+            self._docs: dict[str, tuple[str, str]] = {}
+            self._chunks: dict[str, list[Chunk]] = {}
+            self._manifest: Any = None
+            self.delete_document_calls: list[str] = []
+
+        async def get_document_hash(self, source: str) -> str | None:
+            entry = self._docs.get(source)
+            return entry[1] if entry is not None else None
+
+        async def get_document_id(self, source: str) -> str | None:
+            entry = self._docs.get(source)
+            return entry[0] if entry is not None else None
+
+        async def get_document_sources(self) -> dict[str, str]:
+            return {doc_id: src for src, (doc_id, _) in self._docs.items()}
+
+        async def replace_document(
+            self,
+            source: str,
+            document_id: str,
+            content_hash: str,
+            chunks: list[Chunk],
+            *,
+            source_class: SourceClass = "text",
+            extractor: str | None = None,
+        ) -> None:
+            old = self._docs.get(source)
+            if old is not None:
+                self._chunks.pop(old[0], None)
+            self._docs[source] = (document_id, content_hash)
+            self._chunks[document_id] = list(chunks)
+
+        async def delete_document(self, document_id: str) -> int:
+            self.delete_document_calls.append(document_id)
+            for src, (did, _) in list(self._docs.items()):
+                if did == document_id:
+                    del self._docs[src]
+                    break
+            return len(self._chunks.pop(document_id, []))
+
+        async def verify_manifest(self, identity: Any) -> Any:
+            return self._manifest
+
+        async def write_manifest(self, identity: Any) -> None:
+            self._manifest = identity
+
+        async def get_manifest(self) -> Any:
+            return self._manifest
+
+    class _MinimalVectorStore:
+        def __init__(self) -> None:
+            self._inner = InMemoryVectorStore()
+            self.delete_calls: list[str] = []
+
+        async def add(self, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
+            await self._inner.add(chunks, embeddings)
+
+        async def search(
+            self,
+            query_embedding: list[float],
+            top_k: int = 5,
+            metadata_filter: dict[str, Any] | None = None,
+        ) -> list[tuple[Chunk, float]]:
+            return await self._inner.search(query_embedding, top_k, metadata_filter)
+
+        async def delete(self, document_id: str) -> int:
+            self.delete_calls.append(document_id)
+            # Simulate a pre-dense document with 0 vectors to trigger the mismatch warning.
+            await self._inner.delete(document_id)
+            return 0
+
+    async def run() -> None:
+        mstore = _MinimalMetadataStore()
+        vstore = _MinimalVectorStore()
+        assert not isinstance(mstore, BatchMetadataStoreProtocol)
+        assert not isinstance(vstore, BatchVectorStoreProtocol)
+
+        indexer = Indexer(
+            mstore,
+            FileLoader(allowed_base_dir=docs),
+            embedder=InMemoryEmbedder(dimensions=8),
+            vector_store=vstore,
+        )
+        await indexer.index_directory(str(docs))
+        (docs / "doc_0.md").unlink()
+        (docs / "doc_1.md").unlink()
+
+        with caplog.at_level("WARNING", logger="groundkit.indexer"):
+            report = await indexer.index_directory(str(docs))
+
+        assert report.documents_pruned == 2
+        assert report.vectors_deleted == 0
+        assert len(vstore.delete_calls) == 2
+        assert len(mstore.delete_document_calls) == 2
+        assert "Delete count mismatch" in caplog.text
+
+    asyncio.run(run())
+
+
+def test_prune_emptied_source_uses_keyed_get_document_id_not_full_scan(tmp_path: Path) -> None:
+    """_prune_emptied_source looks up by get_document_id without calling get_document_sources."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    doc_file = docs / "emptied.md"
+    doc_file.write_text("Initial content.", encoding="utf-8")
+
+    async def run() -> None:
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+
+        class _NoScanStore(DelegatingMetadataStore):
+            def __init__(self, inner: SQLiteMetadataStore) -> None:
+                super().__init__(inner)
+                self.forbid_full_scan = False
+                self.get_document_id_calls: list[str] = []
+
+            async def get_document_id(self, source: str) -> str | None:
+                self.get_document_id_calls.append(source)
+                return await super().get_document_id(source)
+
+            async def get_document_sources(self) -> dict[str, str]:
+                if self.forbid_full_scan:
+                    raise AssertionError("get_document_sources must not be called")
+                return await super().get_document_sources()
+
+        store = _NoScanStore(raw_store)
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs))
+            await indexer.index_source(str(doc_file))
+
+            # Also seed a URL document to verify URL sources are looked up literally.
+            url = "https://example.com/emptied"
+            await raw_store.replace_document(
+                url,
+                "url-doc-1",
+                "hash-url",
+                [
+                    Chunk(
+                        chunk_id="c-url-1",
+                        document_id="url-doc-1",
+                        content="hello",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=5,
+                    )
+                ],
+            )
+
+            store.forbid_full_scan = True
+            store.get_document_id_calls.clear()
+
+            # 1. Empty existing file -> pruned via get_document_id.
+            doc_file.write_text("   \n", encoding="utf-8")
+            report = await indexer.index_source(str(doc_file))
+            assert report.documents_pruned == 1
+            assert str(doc_file.resolve()) in store.get_document_id_calls
+
+            # 2. Empty file already absent from store -> returns (0, 0).
+            report_again = await indexer.index_source(str(doc_file))
+            assert report_again.documents_pruned == 0
+
+            # 3. URL source -> compared literally without realpath.
+            pruned_url, _ = await indexer._prune_emptied_source(url)
+            assert pruned_url == 1
+            assert url in store.get_document_id_calls
+            assert await raw_store.get_document_id(url) is None
+        finally:
+            await raw_store.close()
+
+    asyncio.run(run())

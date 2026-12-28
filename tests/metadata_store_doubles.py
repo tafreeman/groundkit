@@ -250,6 +250,9 @@ class DelegatingMetadataStore:
     async def delete_document(self, document_id: str) -> int:
         return await self._inner.delete_document(document_id)
 
+    async def delete_documents(self, document_ids: list[str]) -> int:
+        return await self._inner.delete_documents(document_ids)
+
     async def write_manifest(self, identity: EmbeddingIdentity) -> None:
         await self._inner.write_manifest(identity)
 
