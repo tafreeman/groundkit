@@ -1308,6 +1308,61 @@ class TestSynthesisPass:
         assert report.synthesis.judge_error_count == 0
         assert report.synthesis.judge_provider == "runner-scripted"
 
+    def test_synthesis_max_concurrent_is_forwarded_to_run_synthesis_eval(
+        self, corpus: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: list[int] = []
+        real_run_synthesis_eval = run_synthesis_eval
+
+        async def recording_run_synthesis_eval(*args: Any, **kwargs: Any) -> Any:
+            captured.append(kwargs["max_concurrent"])
+            return await real_run_synthesis_eval(*args, **kwargs)
+
+        monkeypatch.setattr(runner_module, "run_synthesis_eval", recording_run_synthesis_eval)
+        chat: ChatProtocol = _RunnerScriptedChat(["the quokka answer is here [1]"])
+
+        async def run() -> EvalReport:
+            judgments_path = tmp_path / "judgments.jsonl"
+            _write_judgments(judgments_path, [_QUOKKA_JUDGMENT])
+            return await run_eval(
+                corpus,
+                judgments_path,
+                chat=chat,
+                synthesis_max_concurrent=3,
+            )
+
+        report = asyncio.run(run())
+
+        assert report.synthesis is not None
+        assert report.synthesis.answered_count == 1
+        assert captured == [3]
+
+    @pytest.mark.parametrize("bad_value", [0, -1])
+    def test_invalid_synthesis_max_concurrent_raises_before_indexing(
+        self,
+        bad_value: int,
+        corpus: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("corpus preparation/indexing must not run on invalid input")
+
+        monkeypatch.setattr(runner_module, "_prepare_corpus", fail_if_called)
+        monkeypatch.setattr(runner_module, "_index_corpus", fail_if_called)
+
+        judgments_path = tmp_path / "judgments.jsonl"
+        _write_judgments(judgments_path, [_QUOKKA_JUDGMENT])
+
+        with pytest.raises(ValueError, match="synthesis_max_concurrent"):
+            asyncio.run(
+                run_eval(
+                    corpus,
+                    judgments_path,
+                    synthesis_max_concurrent=bad_value,
+                )
+            )
+
 
 class TestPurgeEvalVectorsBatching:
     """``_purge_eval_vectors`` batches via ``delete_many`` with best-effort fallback."""
@@ -1457,57 +1512,3 @@ class TestPurgeEvalVectorsBatching:
                 await mstore.close()
 
         asyncio.run(run())
-    def test_synthesis_max_concurrent_is_forwarded_to_run_synthesis_eval(
-        self, corpus: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        captured: list[int] = []
-        real_run_synthesis_eval = run_synthesis_eval
-
-        async def recording_run_synthesis_eval(*args: Any, **kwargs: Any) -> Any:
-            captured.append(kwargs["max_concurrent"])
-            return await real_run_synthesis_eval(*args, **kwargs)
-
-        monkeypatch.setattr(runner_module, "run_synthesis_eval", recording_run_synthesis_eval)
-        chat: ChatProtocol = _RunnerScriptedChat(["the quokka answer is here [1]"])
-
-        async def run() -> EvalReport:
-            judgments_path = tmp_path / "judgments.jsonl"
-            _write_judgments(judgments_path, [_QUOKKA_JUDGMENT])
-            return await run_eval(
-                corpus,
-                judgments_path,
-                chat=chat,
-                synthesis_max_concurrent=3,
-            )
-
-        report = asyncio.run(run())
-
-        assert report.synthesis is not None
-        assert report.synthesis.answered_count == 1
-        assert captured == [3]
-
-    @pytest.mark.parametrize("bad_value", [0, -1])
-    def test_invalid_synthesis_max_concurrent_raises_before_indexing(
-        self,
-        bad_value: int,
-        corpus: Path,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        async def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
-            raise AssertionError("corpus preparation/indexing must not run on invalid input")
-
-        monkeypatch.setattr(runner_module, "_prepare_corpus", fail_if_called)
-        monkeypatch.setattr(runner_module, "_index_corpus", fail_if_called)
-
-        judgments_path = tmp_path / "judgments.jsonl"
-        _write_judgments(judgments_path, [_QUOKKA_JUDGMENT])
-
-        with pytest.raises(ValueError, match="synthesis_max_concurrent"):
-            asyncio.run(
-                run_eval(
-                    corpus,
-                    judgments_path,
-                    synthesis_max_concurrent=bad_value,
-                )
-            )
