@@ -17,6 +17,9 @@ it scored.
   stdio and streamable HTTP. Clients that open with the `initialize` handshake
   (revisions 2024-11-05 to 2025-11-25) keep working
   ([ADR-0029](docs/adr/ADR-0029-mcp-sdk-v2-serves-both-protocol-eras.md)).
+- Search and synthesis spans carry the standard OpenTelemetry GenAI attributes,
+  such as `gen_ai.operation.name` and `gen_ai.request.model`, next to the
+  `groundkit.*` ones. A failed span also sets `error.type` (ADR-0022).
 
 ### Changed
 

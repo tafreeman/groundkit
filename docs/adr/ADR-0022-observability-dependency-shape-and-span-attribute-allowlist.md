@@ -164,6 +164,24 @@ the allowlist is a type error rather than a code-review miss. That shape is chos
 deliberately for the reason ADR-0001 hazard 3 records — `**kwargs` absorbing something it
 should have rejected is a defect class this repo has already been bitten by.
 
+**Amendment (2026-12-27): five attributes also get their standard name.** Tracing tools
+recognize a model call or a retrieval by the
+[OpenTelemetry GenAI names](https://github.com/open-telemetry/semantic-conventions-genai/tree/v0.1.0),
+which had no release when this record was written. v0.1.0 came out on 2026-11-21, so the
+helper now sets `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`,
+`gen_ai.retrieval.top_k` and `error.type`. All but the first repeat a value that the
+allowlist already permits, and the first is a fixed `chat` or `retrieval`, so nothing new
+leaves the process.
+
+The conventions have Development status and may rename an attribute. The names and the
+version we follow are constants in `telemetry.py`. The `groundkit.*` names stay, because
+existing dashboards use them and most have no standard name. The conventions also define
+attributes for the query, the documents and the messages. Those stay forbidden.
+
+Two things are left out. A chat provider returns only text, so there are no token counts
+to report. Spans keep their `groundkit.*` names, where the conventions prefer
+`chat <model>`.
+
 ### 4. JSON logs carry the existing message *and* structured fields; the message text does not change
 
 The formatter emits one JSON object per record: timestamp, level, logger, message, plus

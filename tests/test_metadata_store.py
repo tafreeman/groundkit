@@ -20,6 +20,7 @@ import pytest
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
 from groundkit.index.metadata import (
+    _SQLITE_IN_CHUNK_SIZE,
     APPLICATION_ID,
     BUSY_TIMEOUT_MS,
     SCHEMA_VERSION,
@@ -27,7 +28,11 @@ from groundkit.index.metadata import (
     collection_store_exists,
     is_groundkit_store,
 )
-from groundkit.index.protocols import MetadataStoreProtocol
+from groundkit.index.protocols import (
+    BatchMetadataStoreProtocol,
+    DocumentReplacement,
+    MetadataStoreProtocol,
+)
 from groundkit.utils.path_safety import ensure_within_base
 from test_protocol_conformance import assert_signature_parity
 
@@ -1654,3 +1659,231 @@ def test_open_reports_an_unlistable_dir_as_storage_error_and_creates_nothing(
         asyncio.run(SQLiteMetadataStore.open(tmp_path, "alpha"))
     monkeypatch.undo()
     assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_replace_documents_commits_entire_batch_with_single_generation_bump(tmp_path: Path) -> None:
+    """replace_documents replaces multiple documents in one transaction and one generation bump."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            assert isinstance(store, BatchMetadataStoreProtocol)
+            await store.replace_document(
+                "/a.md", "doc-a-old", "h-old", [_make_chunk("c-old", "doc-a-old", "old")]
+            )
+            gen_before = await store.get_generation()
+            assert gen_before is not None
+
+            await store.replace_documents(
+                [
+                    DocumentReplacement(
+                        source="/a.md",
+                        document_id="doc-a-new",
+                        content_hash="h-a-new",
+                        chunks=[_make_chunk("c-a-1", "doc-a-new", "alpha")],
+                        source_class="extracted",
+                        extractor="pdf-v1",
+                    ),
+                    DocumentReplacement(
+                        source="/b.md",
+                        document_id="doc-b",
+                        content_hash="h-b",
+                        chunks=[
+                            _make_chunk("c-b-1", "doc-b", "beta-1", chunk_index=0),
+                            _make_chunk("c-b-2", "doc-b", "beta-2", chunk_index=1),
+                        ],
+                    ),
+                ]
+            )
+
+            gen_after = await store.get_generation()
+            assert gen_after == gen_before + 1
+            assert await store.get_document_sources() == {
+                "doc-a-new": "/a.md",
+                "doc-b": "/b.md",
+            }
+            assert await store.get_document_hash("/a.md") == "h-a-new"
+            assert await store.get_document_hash("/b.md") == "h-b"
+            rec_a = await store.get_document_record("doc-a-new")
+            assert rec_a is not None
+            assert rec_a.source_class == "extracted"
+            assert rec_a.extractor == "pdf-v1"
+            assert sorted(c.chunk_id for c in await store.get_chunks()) == [
+                "c-a-1",
+                "c-b-1",
+                "c-b-2",
+            ]
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_replace_documents_rolls_back_entire_batch_on_error(tmp_path: Path) -> None:
+    """A failure on a later item in replace_documents rolls back earlier items in the same batch."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            await store.replace_document(
+                "/a.md", "doc-a-orig", "h-orig", [_make_chunk("c-orig", "doc-a-orig", "orig")]
+            )
+            gen_before = await store.get_generation()
+
+            with pytest.raises(StorageError, match="does not match"):
+                await store.replace_documents(
+                    [
+                        DocumentReplacement(
+                            source="/a.md",
+                            document_id="doc-a-new",
+                            content_hash="h-new",
+                            chunks=[_make_chunk("c-new", "doc-a-new", "new")],
+                        ),
+                        DocumentReplacement(
+                            source="/b.md",
+                            document_id="doc-b",
+                            content_hash="h-b",
+                            chunks=[_make_chunk("c-bad", "wrong-id", "bad")],
+                        ),
+                    ]
+                )
+
+            assert await store.get_generation() == gen_before
+            assert await store.get_document_sources() == {"doc-a-orig": "/a.md"}
+            assert await store.get_document_hash("/a.md") == "h-orig"
+            assert [c.chunk_id for c in await store.get_chunks()] == ["c-orig"]
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_replace_documents_empty_is_noop_and_legacy_is_refused(tmp_path: Path) -> None:
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            gen_before = await store.get_generation()
+            await store.replace_documents([])
+            assert await store.get_generation() == gen_before
+        finally:
+            await store.close()
+
+        _write_legacy_schema(tmp_path, "legacy")
+        legacy = await SQLiteMetadataStore.open(tmp_path, "legacy")
+        try:
+            with pytest.raises(StorageError, match="cannot replace documents"):
+                await legacy.replace_documents([])
+        finally:
+            await legacy.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_deletes_batch_with_single_generation_bump_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    """delete_documents removes multiple documents/chunks in one commit and deduplicates IDs."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            assert isinstance(store, BatchMetadataStoreProtocol)
+            await store.replace_documents(
+                [
+                    DocumentReplacement(
+                        source="/a.md",
+                        document_id="doc-a",
+                        content_hash="h-a",
+                        chunks=[
+                            _make_chunk("c-a-1", "doc-a", "alpha-1", chunk_index=0),
+                            _make_chunk("c-a-2", "doc-a", "alpha-2", chunk_index=1),
+                        ],
+                    ),
+                    DocumentReplacement(
+                        source="/b.md",
+                        document_id="doc-b",
+                        content_hash="h-b",
+                        chunks=[_make_chunk("c-b-1", "doc-b", "beta-1")],
+                    ),
+                    DocumentReplacement(
+                        source="/c.md",
+                        document_id="doc-c",
+                        content_hash="h-c",
+                        chunks=[_make_chunk("c-c-1", "doc-c", "gamma-1")],
+                    ),
+                ]
+            )
+            gen_before = await store.get_generation()
+            assert gen_before is not None
+
+            deleted_chunks = await store.delete_documents(["doc-a", "doc-b", "doc-a", "missing"])
+            assert deleted_chunks == 3
+            assert await store.get_generation() == gen_before + 1
+            assert await store.get_document_sources() == {"doc-c": "/c.md"}
+            assert [c.chunk_id for c in await store.get_chunks()] == ["c-c-1"]
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_empty_is_noop_without_generation_bump(tmp_path: Path) -> None:
+    """delete_documents([]) returns 0 and does not bump generation."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            gen_before = await store.get_generation()
+            assert await store.delete_documents([]) == 0
+            assert await store.get_generation() == gen_before
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_delete_documents_chunks_above_sqlite_in_chunk_size_in_one_transaction(
+    tmp_path: Path,
+) -> None:
+    """delete_documents handles > _SQLITE_IN_CHUNK_SIZE IDs in one _run call and one commit."""
+    total_docs = _SQLITE_IN_CHUNK_SIZE + 75
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            replacements = [
+                DocumentReplacement(
+                    source=f"/doc_{i:04d}.md",
+                    document_id=f"doc-{i:04d}",
+                    content_hash=f"hash-{i:04d}",
+                    chunks=[_make_chunk(f"chunk-{i:04d}", f"doc-{i:04d}", f"body {i}")],
+                )
+                for i in range(total_docs)
+            ]
+            await store.replace_documents(replacements)
+            gen_before = await store.get_generation()
+            assert gen_before is not None
+
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            # Delete all except the last 10 documents, plus duplicates to exercise deduplication.
+            to_delete = [f"doc-{i:04d}" for i in range(total_docs - 10)] + ["doc-0000", "doc-0001"]
+            deleted_chunks = await store.delete_documents(to_delete)
+
+            assert deleted_chunks == total_docs - 10
+            assert run_calls == 1
+            store._run = orig_run  # type: ignore[method-assign]
+            assert await store.get_generation() == gen_before + 1
+            assert await store.count_documents() == 10
+            assert await store.count_chunks() == 10
+        finally:
+            await store.close()
+
+    asyncio.run(run())

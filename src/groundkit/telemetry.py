@@ -81,6 +81,17 @@ synthesize span sites and stays flat under ``groundkit.*``:
 - ``chat_provider``         -> ``groundkit.chat.provider``
 - ``chat_model``            -> ``groundkit.chat.model``
 
+Five of these also have a standard name, and :func:`span_attributes` sets both.
+The standard names come from the OpenTelemetry GenAI conventions, at
+:data:`GENAI_CONVENTIONS_VERSION`. Those have Development status, so a name can
+still change; the constants below are the only place that spells them.
+
+- ``operation``             -> ``gen_ai.operation.name``
+- ``chat_provider``         -> ``gen_ai.provider.name``
+- ``chat_model``            -> ``gen_ai.request.model``
+- ``top_k``                 -> ``gen_ai.retrieval.top_k``
+- ``failure_kind``          -> ``error.type``
+
 ## Structured JSON logging
 
 There is no central logging configuration in this repo today — the CLI
@@ -114,6 +125,21 @@ from opentelemetry.trace import Tracer
 # evals.schema (this module is a leaf; see the module docstring).
 RetrievalMode = Literal["bm25", "dense", "hybrid"]
 Stage = Literal["bm25", "dense", "fusion", "rerank"]
+#: The ``gen_ai.operation.name`` values that groundkit's spans use.
+Operation = Literal["chat", "retrieval"]
+
+#: The release of https://github.com/open-telemetry/semantic-conventions-genai
+#: that the names below follow. Change them together.
+GENAI_CONVENTIONS_VERSION: Final[str] = "0.1.0"
+_GEN_AI_OPERATION_NAME: Final[str] = "gen_ai.operation.name"
+_GEN_AI_PROVIDER_NAME: Final[str] = "gen_ai.provider.name"
+_GEN_AI_REQUEST_MODEL: Final[str] = "gen_ai.request.model"
+_GEN_AI_RETRIEVAL_TOP_K: Final[str] = "gen_ai.retrieval.top_k"
+_ERROR_TYPE: Final[str] = "error.type"
+
+#: Our provider names that have a standard one. The convention names the API
+#: that the call speaks, whoever runs the server.
+_STANDARD_PROVIDER_NAMES: Final[dict[str, str]] = {"openai_compatible": "openai"}
 
 #: Instrumentation scope name shared by every span this package emits, so
 #: `Indexer`, `Retriever` and `Synthesizer` all publish under one scope
@@ -374,6 +400,7 @@ def span_attributes(
     embedding_dimensions: int | None = None,
     chat_provider: str | None = None,
     chat_model: str | None = None,
+    operation: Operation | None = None,
 ) -> dict[str, str | int | float]:
     """Build a span attribute dict from the ADR-0022 allowlist, and nothing else.
 
@@ -422,10 +449,11 @@ def span_attributes(
             attribute a slow chat model to the embedding backend. Neither
             carries prompt or completion text; both are configuration the
             operator chose, not content a user supplied.
+        operation: What the span does, in the terms of the GenAI conventions.
 
     Returns:
         A dict containing only the arguments that were not ``None``, keyed
-        by the dotted ``groundkit.*`` name documented in the module
+        by the dotted names documented in the module
         docstring. OTel attribute values may not be ``None``, so an omitted
         argument is omitted from the result rather than included with a
         ``None`` value.
@@ -439,6 +467,7 @@ def span_attributes(
         attributes["groundkit.retrieval.stage"] = stage
     if top_k is not None:
         attributes["groundkit.retrieval.top_k"] = top_k
+        attributes[_GEN_AI_RETRIEVAL_TOP_K] = top_k
     if result_count is not None:
         attributes["groundkit.result_count"] = result_count
     if candidate_count is not None:
@@ -451,6 +480,7 @@ def span_attributes(
         attributes["groundkit.duration_ms"] = duration_ms
     if failure_kind is not None:
         attributes["groundkit.failure_kind"] = failure_kind
+        attributes[_ERROR_TYPE] = failure_kind
     if request_id is not None:
         attributes["groundkit.request_id"] = request_id
     if http_status is not None:
@@ -463,8 +493,14 @@ def span_attributes(
         attributes["groundkit.embedding.dimensions"] = embedding_dimensions
     if chat_provider is not None:
         attributes["groundkit.chat.provider"] = chat_provider
+        attributes[_GEN_AI_PROVIDER_NAME] = _STANDARD_PROVIDER_NAMES.get(
+            chat_provider, chat_provider
+        )
     if chat_model is not None:
         attributes["groundkit.chat.model"] = chat_model
+        attributes[_GEN_AI_REQUEST_MODEL] = chat_model
+    if operation is not None:
+        attributes[_GEN_AI_OPERATION_NAME] = operation
     return attributes
 
 
