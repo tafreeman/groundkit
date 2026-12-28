@@ -1301,13 +1301,15 @@ def test_bm25_scoring_does_not_run_on_the_event_loop(
     lexical half.
     """
     scoring_threads: list[int] = []
-    original = BM25Index._score_document
+    original = BM25Index.search
 
-    def _recording_score(self: BM25Index, query_tokens: list[str], doc_idx: int) -> float:
+    def _recording_search(
+        self: BM25Index, query: str, *, top_k: int = 5
+    ) -> list[tuple[Chunk, float]]:
         scoring_threads.append(threading.get_ident())
-        return original(self, query_tokens, doc_idx)
+        return original(self, query, top_k=top_k)
 
-    monkeypatch.setattr(BM25Index, "_score_document", _recording_score)
+    monkeypatch.setattr(BM25Index, "search", _recording_search)
 
     async def run() -> None:
         # A dense-bound collection, so the hybrid branch's lexical half is
@@ -1319,13 +1321,13 @@ def test_bm25_scoring_does_not_run_on_the_event_loop(
             scoring_threads.clear()
             await retriever.search(_HYBRID_QUERY, top_k=2, mode=mode)
 
-            assert len(scoring_threads) >= 2, (
-                f"mode {mode!r} never scored the corpus; the hook did not run"
+            assert len(scoring_threads) >= 1, (
+                f"mode {mode!r} never called BM25Index.search; the hook did not run"
             )
             offenders = [t for t in scoring_threads if t == loop_thread]
             assert not offenders, (
-                f"mode {mode!r}: BM25 scored on the event loop thread ({loop_thread}) "
-                f"for {len(offenders)} of {len(scoring_threads)} chunks"
+                f"mode {mode!r}: BM25 searched on the event loop thread ({loop_thread}) "
+                f"for {len(offenders)} of {len(scoring_threads)} calls"
             )
 
         await store.close()

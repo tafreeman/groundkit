@@ -330,6 +330,26 @@ def _build_delete_predicate(document_id: str) -> str:
     return f"document_id = '{escaped}'"
 
 
+def _build_delete_many_predicate(document_ids: list[str]) -> str:
+    """Build a LanceDB delete predicate for multiple ``document_ids``.
+
+    Every ID is validated via :func:`_validate_document_id` before reaching
+    the SQL expression, deduplicated in input order.
+    """
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for doc_id in document_ids:
+        _validate_document_id(doc_id)
+        if doc_id not in seen:
+            seen.add(doc_id)
+            unique_ids.append(doc_id)
+    if len(unique_ids) == 1:
+        escaped = unique_ids[0].replace("'", "''")
+        return f"document_id = '{escaped}'"
+    literals = ", ".join(f"'{doc_id.replace(chr(39), chr(39) * 2)}'" for doc_id in unique_ids)
+    return f"document_id IN ({literals})"
+
+
 class InMemoryVectorStore:
     """Pure-Python in-memory vector store — the dev/test double (ADR-0001 promote decision).
 
@@ -478,7 +498,7 @@ class InMemoryVectorStore:
         return removed
 
     async def delete_many(self, document_ids: list[str]) -> int:
-        """Delete all vectors for every document in ``document_ids``.
+        """Delete all vectors for every document in ``document_ids`` in one pass.
 
         Implements :class:`~groundkit.index.protocols.BatchVectorStoreProtocol`.
 
@@ -931,7 +951,7 @@ class LanceDBVectorStore:
         return int(before) - int(after)
 
     async def delete_many(self, document_ids: list[str]) -> int:
-        """Delete all vectors for every document in ``document_ids`` in one locked pass.
+        """Delete all vectors for every document in ``document_ids`` in one table delete.
 
         Implements :class:`~groundkit.index.protocols.BatchVectorStoreProtocol`.
 
@@ -946,20 +966,12 @@ class LanceDBVectorStore:
         """
         if not document_ids:
             return 0
-        unique_ids = list(dict.fromkeys(document_ids))
-        predicates = [_build_delete_predicate(doc_id) for doc_id in unique_ids]
-        # Chunk large OR predicates so SQL expression depth stays bounded.
-        chunk_size = 256
-        combined_predicates = [
-            " OR ".join(predicates[start : start + chunk_size])
-            for start in range(0, len(predicates), chunk_size)
-        ]
+        predicate = _build_delete_many_predicate(document_ids)
         async with self._lock:
             if self._table is None:
                 return 0
             before = await asyncio.to_thread(self._table.count_rows)
-            for predicate in combined_predicates:
-                await asyncio.to_thread(self._table.delete, predicate)
+            await asyncio.to_thread(self._table.delete, predicate)
             after = await asyncio.to_thread(self._table.count_rows)
         return int(before) - int(after)
 

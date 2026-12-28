@@ -691,13 +691,13 @@ class TestSearchCallableConformance:
 
 
 class TestBatchStoreProtocolConformance:
-    """Optional batch capability protocols for metadata and vector stores."""
+    """Optional batch store protocols match their concrete store implementations."""
 
-    def test_sqlite_metadata_store_matches_batch_metadata_protocol(self) -> None:
+    def test_sqlite_metadata_store_matches_batch_metadata_store_protocol(self) -> None:
         assert_signature_parity(BatchMetadataStoreProtocol, SQLiteMetadataStore)
 
-    def test_in_memory_vector_store_matches_batch_vector_protocol(self) -> None:
+    def test_in_memory_vector_store_matches_batch_vector_store_protocol(self) -> None:
         assert_signature_parity(BatchVectorStoreProtocol, InMemoryVectorStore)
 
-    def test_lancedb_vector_store_matches_batch_vector_protocol(self) -> None:
+    def test_lancedb_vector_store_matches_batch_vector_store_protocol(self) -> None:
         assert_signature_parity(BatchVectorStoreProtocol, LanceDBVectorStore)

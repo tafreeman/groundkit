@@ -46,6 +46,7 @@ flat-import convention ``test_protocol_conformance``'s shared
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
 
     from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
     from groundkit.index.metadata import SQLiteMetadataStore
-    from groundkit.index.protocols import DocumentRecord
+    from groundkit.index.protocols import DocumentRecord, DocumentReplacement
 
 
 def _refuse(store: object, member: str) -> NotImplementedError:
@@ -237,6 +238,9 @@ class DelegatingMetadataStore:
             extractor=extractor,
         )
 
+    async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
+        await self._inner.replace_documents(replacements)
+
     async def get_chunks(self) -> list[Chunk]:
         return await self._inner.get_chunks()
 
@@ -260,6 +264,11 @@ class DelegatingMetadataStore:
 
     async def get_document_record(self, document_id: str) -> DocumentRecord | None:
         return await self._inner.get_document_record(document_id)
+
+    async def get_document_records_by_ids(
+        self, document_ids: Iterable[str]
+    ) -> dict[str, DocumentRecord]:
+        return await self._inner.get_document_records_by_ids(document_ids)
 
     async def get_document_records(self) -> dict[str, DocumentRecord]:
         return await self._inner.get_document_records()

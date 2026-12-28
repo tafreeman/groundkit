@@ -929,3 +929,44 @@ def test_in_memory_search_snapshots_the_pairing_before_dispatch(
         assert len(store._vectors) == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["memory", "lancedb"])
+def test_delete_many_removes_multiple_documents_and_validates_ids(
+    backend: str, tmp_path: Path
+) -> None:
+    """delete_many removes all targeted documents in one call and rejects unsafe IDs."""
+
+    async def run() -> None:
+        store: InMemoryVectorStore | LanceDBVectorStore
+        if backend == "memory":
+            store = InMemoryVectorStore()
+        else:
+            store = await LanceDBVectorStore.open(tmp_path / "vec.lance", "chunks")
+
+        assert await store.delete_many([]) == 0
+        await store.add(
+            [
+                _make_chunk("c0", "d0", "alpha", chunk_index=0),
+                _make_chunk("c1", "d0", "alpha-2", chunk_index=1),
+                _make_chunk("c2", "d1", "beta", chunk_index=0),
+                _make_chunk("c3", "d2", "gamma", chunk_index=0),
+            ],
+            [_unit_vector(0), _unit_vector(1), _unit_vector(2), _unit_vector(3)],
+        )
+
+        # Duplicate IDs are deduplicated; d2 remains untouched.
+        removed = await store.delete_many(["d0", "d1", "d0"])
+        assert removed == 3
+        remaining = await store.search(_unit_vector(3), top_k=_PROBE_TOP_K)
+        assert [c.chunk_id for c, _ in remaining] == ["c3"]
+
+        # Single ID path works as well.
+        assert await store.delete_many(["d2"]) == 1
+        assert await store.search(_unit_vector(3), top_k=_PROBE_TOP_K) == []
+
+        # Unsafe ID is rejected before reaching any predicate.
+        with pytest.raises(StorageError):
+            await store.delete_many(["d0", "bad' OR '1'='1"])
+
+    asyncio.run(run())

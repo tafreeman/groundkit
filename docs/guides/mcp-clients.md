@@ -13,6 +13,11 @@ MCP. The target is that `grk ingest ./docs && grk serve-mcp` connects from Claud
 Desktop or Claude Code with configuration someone else could follow, and this page is
 that configuration.
 
+Both transports serve the current MCP revision, 2026-07-28, and the four older ones that
+open with an `initialize` handshake, back to 2024-11-05. You don't choose one, because
+the server answers in the revision that your client speaks
+([ADR-0029](../adr/ADR-0029-mcp-sdk-v2-serves-both-protocol-eras.md)).
+
 ## Prerequisites
 
 ```bash

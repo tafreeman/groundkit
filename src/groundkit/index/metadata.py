@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, TypeVar
@@ -43,6 +43,11 @@ from groundkit.utils.path_safety import ensure_within_base
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+#: Conservative per-statement bind-parameter cap for ``WHERE document_id IN (...)``.
+#: Keeps every query below SQLite's historical 999-parameter default while still
+#: executing all chunks inside a single locked worker-thread call.
+_SQLITE_IN_CHUNK_SIZE: Final[int] = 900
 
 #: Allowed characters for a collection name: ASCII letters, digits, and the
 #: conservative separators ``-``, ``_``, ``.``. The character class alone
@@ -616,6 +621,52 @@ class SQLiteMetadataStore:
 
         return await self._run(_op)
 
+    async def get_document_records_by_ids(
+        self, document_ids: Iterable[str]
+    ) -> dict[str, DocumentRecord]:
+        """Return ``{document_id: DocumentRecord}`` for the requested IDs in one batch.
+
+        Deduplicates ``document_ids`` preserving first-seen order and chunks the
+        SQL ``IN`` clause by :data:`_SQLITE_IN_CHUNK_SIZE` so arbitrarily large
+        batches stay within SQLite bind-parameter limits, all inside a single
+        :meth:`_run` lock acquisition and worker-thread dispatch.
+
+        Absent IDs are omitted from the returned mapping rather than raising,
+        preserving the same fail-closed contract as :meth:`get_document_record`.
+
+        Args:
+            document_ids: Document identifiers to resolve.
+
+        Raises:
+            StorageError: This store predates the ``source_class``/
+                ``extractor`` columns (schema v3, ADR-0016), or a backend
+                failure occurs.
+        """
+        self._require_source_class_capable("read document records")
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return {}
+
+        def _op() -> dict[str, DocumentRecord]:
+            records: dict[str, DocumentRecord] = {}
+            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+                batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(batch))
+                # Safe: ``placeholders`` is strictly a comma-separated sequence of
+                # ``?`` parameter markers; all IDs are passed as bound parameters.
+                query = (
+                    "SELECT document_id, source, source_class, extractor "  # noqa: S608
+                    f"FROM documents WHERE document_id IN ({placeholders})"
+                )
+                cur = self._conn.execute(query, batch)
+                for row in cur.fetchall():
+                    records[str(row[0])] = DocumentRecord(
+                        source=str(row[1]), source_class=row[2], extractor=row[3]
+                    )
+            return records
+
+        return await self._run(_op)
+
     async def get_document_records(self) -> dict[str, DocumentRecord]:
         """Return a ``document_id -> DocumentRecord`` map for every stored document.
 
@@ -743,71 +794,55 @@ class SQLiteMetadataStore:
         ingested_at = _now_iso()
 
         def _op() -> None:
-            self._delete_existing_source(source)
-            self._conn.execute(
-                "INSERT INTO documents "
-                "(document_id, source, content_hash, ingested_at, source_class, extractor) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (document_id, source, content_hash, ingested_at, source_class, extractor),
+            self._replace_document_in_tx(
+                source=source,
+                document_id=document_id,
+                content_hash=content_hash,
+                chunks=chunks,
+                ingested_at=ingested_at,
+                source_class=source_class,
+                extractor=extractor,
             )
-            for chunk in chunks:
-                if chunk.document_id != document_id:
-                    raise StorageError(
-                        f"chunk.document_id {chunk.document_id!r} does not match "
-                        f"document_id {document_id!r} for source {source!r}"
-                    )
-            self._insert_chunks(chunks)
             self._bump_generation()
             self._conn.commit()
 
         await self._run(_op)
 
-    async def replace_documents(self, documents: list[DocumentReplacement]) -> None:
+    async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
         """Atomically replace multiple documents and their chunks in one transaction.
 
-        Implements :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol`.
-        Executes all source deletions, document inserts, chunk validations, chunk
-        inserts, a single generation bump, and a single ``self._conn.commit()``
-        inside one :meth:`_run` call. Any failure rolls back the entire batch.
+        Implements :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol`:
+        every document in ``replacements`` is replaced inside a single
+        :meth:`_run` call, one generation bump, and one ``commit()``. If any
+        replacement fails (e.g. a mismatched ``document_id`` or non-JSON
+        metadata), :meth:`_run` rolls back the entire batch.
 
         Args:
-            documents: Batch of :class:`DocumentReplacement` records to commit.
-                An empty list is a no-op (no generation bump, no commit).
+            replacements: Documents and chunks to persist. An empty list is a
+                no-op (no generation bump, no commit).
 
         Raises:
-            StorageError: This store predates schema v3, any chunk's
-                ``document_id`` disagrees with its parent document's
-                ``document_id``, chunk metadata is not JSON-serializable, or
-                a backend failure occurs.
+            StorageError: This store predates schema v3 (ADR-0016); a chunk's
+                ``document_id`` does not match its document's ``document_id``;
+                a chunk has non-JSON-serializable metadata; or a backend
+                failure occurs.
         """
         self._require_source_class_capable("replace documents")
-        if not documents:
+        if not replacements:
             return
         ingested_at = _now_iso()
 
         def _op() -> None:
-            for item in documents:
-                self._delete_existing_source(item.source)
-                self._conn.execute(
-                    "INSERT INTO documents "
-                    "(document_id, source, content_hash, ingested_at, source_class, extractor) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        item.document_id,
-                        item.source,
-                        item.content_hash,
-                        ingested_at,
-                        item.source_class,
-                        item.extractor,
-                    ),
+            for item in replacements:
+                self._replace_document_in_tx(
+                    source=item.source,
+                    document_id=item.document_id,
+                    content_hash=item.content_hash,
+                    chunks=item.chunks,
+                    ingested_at=ingested_at,
+                    source_class=item.source_class,
+                    extractor=item.extractor,
                 )
-                for chunk in item.chunks:
-                    if chunk.document_id != item.document_id:
-                        raise StorageError(
-                            f"chunk.document_id {chunk.document_id!r} does not match "
-                            f"document_id {item.document_id!r} for source {item.source!r}"
-                        )
-                self._insert_chunks(item.chunks)
             self._bump_generation()
             self._conn.commit()
 
@@ -1103,6 +1138,33 @@ class SQLiteMetadataStore:
             self._conn.execute(
                 "DELETE FROM documents WHERE document_id = ?", (existing_document_id,)
             )
+
+    def _replace_document_in_tx(
+        self,
+        *,
+        source: str,
+        document_id: str,
+        content_hash: str,
+        chunks: list[Chunk],
+        ingested_at: str,
+        source_class: SourceClass,
+        extractor: str | None,
+    ) -> None:
+        """Replace one document and its chunks inside an open ``_op``; does not commit."""
+        self._delete_existing_source(source)
+        self._conn.execute(
+            "INSERT INTO documents "
+            "(document_id, source, content_hash, ingested_at, source_class, extractor) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (document_id, source, content_hash, ingested_at, source_class, extractor),
+        )
+        for chunk in chunks:
+            if chunk.document_id != document_id:
+                raise StorageError(
+                    f"chunk.document_id {chunk.document_id!r} does not match "
+                    f"document_id {document_id!r} for source {source!r}"
+                )
+        self._insert_chunks(chunks)
 
     def _insert_chunks(self, chunks: list[Chunk]) -> None:
         """Insert ``chunks`` in order. Must be called from within an ``_op``; does not commit.

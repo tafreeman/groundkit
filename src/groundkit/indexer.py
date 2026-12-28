@@ -36,14 +36,14 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from groundkit import snapshots
 from groundkit.config import ChunkingConfig, EmbeddingConfig
-from groundkit.errors import ConfigurationError, IngestionError
+from groundkit.errors import ConfigurationError, IngestionError, StorageError
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.dense import verify_dense_side_present
 from groundkit.index.protocols import (
@@ -82,6 +82,18 @@ DEFAULT_EMBED_QUEUE_SIZE: int = 2
 #: ADR-0022 decision 5 names, has never existed; the two real entry points
 #: below are what it actually describes).
 tracer = get_tracer()
+
+#: Default micro-batch document budget for :meth:`Indexer.index_directory`.
+#: Chosen as a multiple of :attr:`~groundkit.config.EmbeddingConfig.batch_size`
+#: (32) so small 1- and 2-chunk files pack full HTTP embedding batches while
+#: keeping per-wave memory bounded.
+DEFAULT_BATCH_DOCUMENTS: Final[int] = 64
+
+#: Default micro-batch chunk budget for :meth:`Indexer.index_directory`.
+#: Splits waves of large multi-chunk documents into bounded embedding and
+#: storage flushes (a single document exceeding this budget still flushes on
+#: its own).
+DEFAULT_BATCH_CHUNKS: Final[int] = 256
 
 
 def _is_url_source(source: str) -> bool:
@@ -268,7 +280,13 @@ class Indexer:
         snapshot_dir: Path | None = None,
         batch_chunk_target: int | None = None,
         batch_flush_interval_seconds: float = DEFAULT_BATCH_FLUSH_INTERVAL_SECONDS,
+        max_batch_documents: int | None = None,
+        max_batch_chunks: int | None = None,
     ) -> None:
+        if max_batch_documents is not None and max_batch_documents < 1:
+            raise ValueError(f"max_batch_documents must be >= 1, got {max_batch_documents}")
+        if max_batch_chunks is not None and max_batch_chunks < 1:
+            raise ValueError(f"max_batch_chunks must be >= 1, got {max_batch_chunks}")
         # The dense pair is validated at construction, not discovered
         # mid-ingest: half a dense path is always a caller bug, and each
         # half fails differently (see the messages), so name the missing one.
@@ -306,8 +324,15 @@ class Indexer:
         # so cleanup is this class's job, and a collection that never
         # ingested a URL pays nothing for it.
         self._snapshot_dir = snapshot_dir
-        self._batch_chunk_target = _resolve_batch_chunk_target(embedder, batch_chunk_target)
+        self._batch_chunk_target = _resolve_batch_chunk_target(
+            embedder,
+            batch_chunk_target,
+            max_batch_documents=max_batch_documents,
+            max_batch_chunks=max_batch_chunks,
+        )
         self._batch_flush_interval_seconds = batch_flush_interval_seconds
+        self._max_batch_documents = max_batch_documents
+        self._max_batch_chunks = max_batch_chunks
         # True once this instance has successfully bound the collection
         # manifest; see _ensure_manifest for why binding waits for the
         # first real dense write instead of happening here or at run start.
@@ -538,9 +563,11 @@ class Indexer:
         and the SQLite commit.
         """
         target_chunks = self._batch_chunk_target
+        max_batch_docs = self._max_batch_documents
+        max_batch_chunks = self._max_batch_chunks
         flush_interval = self._batch_flush_interval_seconds
         prepared_queue: asyncio.Queue[_PreparedDocument | None] = asyncio.Queue(
-            maxsize=max(max_concurrent * 2, target_chunks)
+            maxsize=max(max_concurrent * 2, target_chunks, max_batch_docs or 0)
         )
         embed_queue: asyncio.Queue[_EmbeddedBatch | None] = asyncio.Queue(
             maxsize=DEFAULT_EMBED_QUEUE_SIZE
@@ -581,9 +608,11 @@ class Indexer:
                     pruned += w_pruned
                     stage1_vectors_deleted += w_vdel
                 except Exception as exc:
+                    # Record the failure with its path-sorted index and keep
+                    # processing remaining files so one unreadable file never
+                    # prevents later files from being indexed; the earliest
+                    # failure is still raised deterministically after completion.
                     stage1_errors.append((file_idx, exc))
-                    stop_accepting.set()
-                    return
 
         async def _stage1_prepare() -> None:
             worker_count = min(max_concurrent, len(files))
@@ -601,7 +630,6 @@ class Indexer:
 
         async def _stage2_batch_and_embed() -> None:
             nonlocal stage2_error
-            loop = asyncio.get_running_loop()
             embedder = self._embedder
             vector_store = self._vector_store
             dense = embedder is not None and vector_store is not None
@@ -609,17 +637,30 @@ class Indexer:
             pending: list[_PreparedDocument] = []
             pending_sources: set[str] = set()
             pending_chunks = 0
-            batch_started_at: float | None = None
+
+            def _batch_is_full() -> bool:
+                if pending_chunks >= target_chunks:
+                    return True
+                return max_batch_docs is not None and len(pending) >= max_batch_docs
+
+            def _needs_flush_before(item: _PreparedDocument) -> bool:
+                if not pending:
+                    return False
+                if item.doc.source in pending_sources:
+                    return True
+                return (
+                    max_batch_chunks is not None
+                    and pending_chunks + len(item.chunks) > max_batch_chunks
+                )
 
             async def _flush() -> bool:
-                nonlocal pending, pending_sources, pending_chunks, batch_started_at
+                nonlocal pending, pending_sources, pending_chunks
                 if not pending:
                     return True
                 items = pending
                 pending = []
                 pending_sources = set()
                 pending_chunks = 0
-                batch_started_at = None
 
                 batch_chunks = [chunk for item in items for chunk in item.chunks]
                 batch_embeddings: list[list[float]] = []
@@ -627,6 +668,11 @@ class Indexer:
                     batch_embeddings = await embedder.embed(
                         [chunk.content for chunk in batch_chunks]
                     )
+                    if len(batch_embeddings) != len(batch_chunks):
+                        raise StorageError(
+                            f"chunks ({len(batch_chunks)}) and embeddings "
+                            f"({len(batch_embeddings)}) must have the same length"
+                        )
                 embedded = _EmbeddedBatch(
                     items=items,
                     chunks=batch_chunks,
@@ -636,10 +682,7 @@ class Indexer:
 
             try:
                 while not stage3_failed.is_set():
-                    timeout: float | None = None
-                    if batch_started_at is not None:
-                        elapsed = loop.time() - batch_started_at
-                        timeout = max(0.0, flush_interval - elapsed)
+                    timeout: float | None = flush_interval if pending else None
 
                     aborted, timed_out, item = await _get_or_abort(
                         prepared_queue, stage3_failed, timeout
@@ -654,16 +697,14 @@ class Indexer:
                         await _flush()
                         break
 
-                    if item.doc.source in pending_sources and not await _flush():
+                    if _needs_flush_before(item) and not await _flush():
                         break
                     pending.append(item)
                     pending_sources.add(item.doc.source)
                     pending_chunks += len(item.chunks)
-                    if batch_started_at is None:
-                        batch_started_at = loop.time()
 
                     saw_sentinel = False
-                    while pending_chunks < target_chunks and not stage3_failed.is_set():
+                    while not _batch_is_full() and not stage3_failed.is_set():
                         try:
                             next_item = prepared_queue.get_nowait()
                         except asyncio.QueueEmpty:
@@ -671,18 +712,16 @@ class Indexer:
                         if next_item is None:
                             saw_sentinel = True
                             break
-                        if next_item.doc.source in pending_sources:
-                            if not await _flush():
-                                saw_sentinel = True
-                                break
-                            batch_started_at = loop.time()
+                        if _needs_flush_before(next_item) and not await _flush():
+                            saw_sentinel = True
+                            break
                         pending.append(next_item)
                         pending_sources.add(next_item.doc.source)
                         pending_chunks += len(next_item.chunks)
 
                     if stage3_failed.is_set():
                         break
-                    if pending_chunks >= target_chunks or saw_sentinel:
+                    if _batch_is_full() or saw_sentinel:
                         if not await _flush():
                             break
                         if saw_sentinel:
@@ -1304,7 +1343,9 @@ class Indexer:
                 continue
 
             try:
-                chunks = self._chunker.chunk(doc, config=self._chunking_config)
+                chunks = await asyncio.to_thread(
+                    self._chunker.chunk, doc, config=self._chunking_config
+                )
             except Exception as exc:
                 raise IngestionError(
                     f"Chunking failed for document {doc.document_id}: {exc}"
@@ -1370,17 +1411,30 @@ class Indexer:
         return 0, 0
 
 
-def _resolve_batch_chunk_target(embedder: EmbeddingProtocol | None, override: int | None) -> int:
+def _resolve_batch_chunk_target(
+    embedder: EmbeddingProtocol | None,
+    override: int | None,
+    *,
+    max_batch_documents: int | None = None,
+    max_batch_chunks: int | None = None,
+) -> int:
     """Resolve Stage 2's chunk-count flush threshold.
 
-    Uses ``override`` when explicitly supplied, otherwise matches the
-    embedder's configured ``batch_size`` when available, falling back to
+    Uses ``override`` when explicitly supplied. Otherwise, if the caller
+    explicitly configured micro-batch caps (``max_batch_chunks`` or
+    ``max_batch_documents``), respects ``max_batch_chunks`` (defaulting to
+    :data:`DEFAULT_BATCH_CHUNKS`). Otherwise matches the embedder's configured
+    ``batch_size`` when available, falling back to
     :attr:`EmbeddingConfig.batch_size` (32).
     """
     if override is not None:
         if override < 1:
             raise ValueError(f"batch_chunk_target must be >= 1, got {override}")
         return override
+    if max_batch_chunks is not None:
+        return max_batch_chunks
+    if max_batch_documents is not None:
+        return DEFAULT_BATCH_CHUNKS
     if embedder is not None:
         config = getattr(embedder, "_config", None)
         batch_size = getattr(config, "batch_size", None)

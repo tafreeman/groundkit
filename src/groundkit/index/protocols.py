@@ -294,13 +294,14 @@ class DocumentRecordStoreProtocol(Protocol):
         ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DocumentReplacement:
-    """One document and its chunks to persist atomically inside a batch.
+    """One document and its chunks to atomically replace in a batch.
 
-    Used by :class:`BatchMetadataStoreProtocol` so a single SQLite transaction
-    can replace multiple documents and their chunks in one commit without
-    widening :class:`MetadataStoreProtocol`.
+    Carries the exact same fields as
+    :meth:`MetadataStoreProtocol.replace_document` so a batch-capable store
+    can commit an entire batch inside one transaction without widening
+    :class:`MetadataStoreProtocol`.
 
     Attributes:
         source: File path, URL, or other unique source identifier.
@@ -322,19 +323,19 @@ class DocumentReplacement:
 
 @runtime_checkable
 class BatchMetadataStoreProtocol(Protocol):
-    """Optional capability: a store that replaces multiple documents in one transaction.
+    """Optional capability: a metadata store that replaces multiple documents in one transaction.
 
     Deliberately **not** a member of :class:`MetadataStoreProtocol`, following
     :class:`DocumentRecordStoreProtocol`'s optional-capability pattern so
-    existing protocol-conforming stores and test doubles keep passing without
-    modification. Callers check ``isinstance(store, BatchMetadataStoreProtocol)``
+    custom stores and minimal test doubles remain valid without implementing
+    batch writes. Callers check ``isinstance(store, BatchMetadataStoreProtocol)``
     and fall back to :meth:`MetadataStoreProtocol.replace_document` when absent.
     """
 
-    async def replace_documents(self, documents: list[DocumentReplacement]) -> None:
-        """Atomically replace multiple documents and their chunks in one transaction.
+    async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
+        """Atomically replace every document and its chunks in ``replacements`` in one commit.
 
-        If ``documents`` is empty, this is a no-op. If any document or chunk
+        If ``replacements`` is empty, this is a no-op. If any document or chunk
         fails validation or persistence, the entire batch must roll back so no
         partial commit is visible.
         """
@@ -394,9 +395,10 @@ class BatchVectorStoreProtocol(Protocol):
     """Optional capability: a vector store that deletes multiple documents in one call.
 
     Deliberately **not** a member of :class:`VectorStoreProtocol`, matching
-    :class:`DocumentRecordStoreProtocol`'s optional-capability pattern.
-    Callers check ``isinstance(vector_store, BatchVectorStoreProtocol)`` and
-    fall back to :meth:`VectorStoreProtocol.delete` when absent.
+    :class:`DocumentRecordStoreProtocol`'s optional-capability pattern so
+    custom stores and minimal test doubles remain valid. Callers check
+    ``isinstance(vector_store, BatchVectorStoreProtocol)`` and fall back to
+    :meth:`VectorStoreProtocol.delete` when absent.
     """
 
     async def delete_many(self, document_ids: list[str]) -> int:
