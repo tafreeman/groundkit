@@ -32,7 +32,11 @@ import pytest
 
 from groundkit.contracts import RetrievalResult
 from groundkit.errors import ChatError
-from groundkit.evals.synthesis_eval import hash_prompt_template, run_synthesis_eval
+from groundkit.evals.synthesis_eval import (
+    DEFAULT_SYNTHESIS_MAX_CONCURRENT,
+    hash_prompt_template,
+    run_synthesis_eval,
+)
 from groundkit.providers.judge import DEFAULT_JUDGE_PROMPT, FaithfulnessJudge
 from groundkit.providers.llm import RedactingChat
 from groundkit.providers.protocols import ChatProtocol
@@ -383,3 +387,202 @@ class TestChatErrorPropagation:
             asyncio.run(
                 run_synthesis_eval([("q", [_result()])], chat=chat, input_stage="bm25", judge=judge)
             )
+
+
+class _ConcurrencyTrackingChat:
+    """Async chat double that yields and records peak in-flight concurrency."""
+
+    def __init__(self, *, delay_seconds: float = 0.02) -> None:
+        self._delay_seconds = delay_seconds
+        self._in_flight = 0
+        self.peak = 0
+        self.calls = 0
+
+    @property
+    def provider(self) -> str:
+        return "concurrency-tracker"
+
+    @property
+    def model_name(self) -> str:
+        return "concurrency-tracker-v1"
+
+    async def complete(self, prompt: str, *, system: str | None = None) -> str:
+        self.calls += 1
+        self._in_flight += 1
+        self.peak = max(self.peak, self._in_flight)
+        try:
+            await asyncio.sleep(self._delay_seconds)
+            if '"faithful"' in prompt:
+                return _verdict_json(faithful=True)
+            return "grounded answer [1]"
+        finally:
+            self._in_flight -= 1
+
+
+class _PromptKeyedAsyncChat:
+    """Async chat double keyed by query marker with staggered delays."""
+
+    def __init__(
+        self,
+        synth_responses: dict[str, tuple[float, str]],
+        judge_responses: dict[str, tuple[float, str]],
+    ) -> None:
+        self._synth_responses = synth_responses
+        self._judge_responses = judge_responses
+
+    @property
+    def provider(self) -> str:
+        return "prompt-keyed"
+
+    @property
+    def model_name(self) -> str:
+        return "prompt-keyed-v1"
+
+    async def complete(self, prompt: str, *, system: str | None = None) -> str:
+        table = self._judge_responses if '"faithful"' in prompt else self._synth_responses
+        for key, (delay, response) in table.items():
+            if key in prompt:
+                await asyncio.sleep(delay)
+                return response
+        raise ChatError(f"no scripted response for prompt: {prompt!r}")
+
+
+class _SiblingTrackingErrorChat:
+    """Async chat double where queries fail at different times alongside a slow sibling."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.finished: list[str] = []
+
+    @property
+    def provider(self) -> str:
+        return "sibling-tracker"
+
+    @property
+    def model_name(self) -> str:
+        return "sibling-tracker-v1"
+
+    async def complete(self, prompt: str, *, system: str | None = None) -> str:
+        if "query-0" in prompt:
+            self.started.append("query-0")
+            await asyncio.sleep(0.03)
+            raise ChatError("error-from-query-0")
+        if "query-1" in prompt:
+            self.started.append("query-1")
+            await asyncio.sleep(0)
+            raise ChatError("error-from-query-1")
+        if "query-2" in prompt:
+            self.started.append("query-2")
+            await asyncio.sleep(0.05)
+            self.finished.append("query-2")
+            return "sibling answer [1]"
+        raise ChatError(f"unexpected prompt: {prompt!r}")
+
+
+class TestBoundedConcurrency:
+    """Bounded asyncio concurrency, validation, determinism, and sibling settling."""
+
+    def test_default_max_concurrent_is_positive(self) -> None:
+        assert DEFAULT_SYNTHESIS_MAX_CONCURRENT >= 1
+
+    @pytest.mark.parametrize("bad_value", [0, -1])
+    def test_invalid_max_concurrent_raises_value_error(self, bad_value: int) -> None:
+        chat = _SynthesisEvalScriptedChat(["the answer is here [1]"])
+        with pytest.raises(ValueError, match="max_concurrent"):
+            asyncio.run(
+                run_synthesis_eval(
+                    [("q", [_result()])],
+                    chat=chat,
+                    input_stage="bm25",
+                    max_concurrent=bad_value,
+                )
+            )
+        assert chat.calls == []
+
+    def test_peak_in_flight_concurrency_respects_max_concurrent(self) -> None:
+        chat = _ConcurrencyTrackingChat(delay_seconds=0.02)
+        judge = FaithfulnessJudge(chat)
+        query_results = [(f"query-{i}", [_result()]) for i in range(8)]
+
+        report = asyncio.run(
+            run_synthesis_eval(
+                query_results,
+                chat=chat,
+                input_stage="bm25",
+                judge=judge,
+                max_concurrent=3,
+            )
+        )
+
+        assert chat.peak == 3
+        assert report.answered_count == 8
+        assert report.judged_count == 8
+        assert report.faithful_count == 8
+
+    def test_concurrent_tallies_match_serial_execution(self) -> None:
+        synth_responses = {
+            "q-ans-faith": (0.04, "grounded answer [1]"),
+            "q-ans-unfaith": (0.01, "grounded answer [1]"),
+            "q-abs-faith": (0.03, "I cannot answer from the provided sources"),
+            "q-abs-jerr": (0.02, "I cannot answer from the provided sources"),
+            "q-rej": (0.005, "invalid citation [99]"),
+        }
+        judge_responses = {
+            "q-ans-faith": (0.02, _verdict_json(faithful=True)),
+            "q-ans-unfaith": (0.03, _verdict_json(faithful=False, unsupported_claims=["x"])),
+            "q-abs-faith": (0.01, _verdict_json(faithful=True)),
+            "q-abs-jerr": (0.005, "not valid json"),
+        }
+        query_results = [(key, [_result()]) for key in synth_responses]
+
+        serial_chat = _PromptKeyedAsyncChat(synth_responses, judge_responses)
+        serial_report = asyncio.run(
+            run_synthesis_eval(
+                query_results,
+                chat=serial_chat,
+                input_stage="bm25",
+                judge=FaithfulnessJudge(serial_chat),
+                max_concurrent=1,
+            )
+        )
+
+        concurrent_chat = _PromptKeyedAsyncChat(synth_responses, judge_responses)
+        concurrent_report = asyncio.run(
+            run_synthesis_eval(
+                query_results,
+                chat=concurrent_chat,
+                input_stage="bm25",
+                judge=FaithfulnessJudge(concurrent_chat),
+                max_concurrent=4,
+            )
+        )
+
+        assert concurrent_report == serial_report
+        assert concurrent_report.answered_count == 2
+        assert concurrent_report.abstained_count == 2
+        assert concurrent_report.rejected_count == 1
+        assert concurrent_report.judged_count == 4
+        assert concurrent_report.faithful_count == 2
+        assert concurrent_report.unfaithful_count == 1
+        assert concurrent_report.judge_error_count == 1
+
+    def test_chat_error_propagates_in_query_order_after_siblings_settle(self) -> None:
+        chat = _SiblingTrackingErrorChat()
+        query_results = [
+            ("query-0", [_result()]),
+            ("query-1", [_result()]),
+            ("query-2", [_result()]),
+        ]
+
+        with pytest.raises(ChatError, match="error-from-query-0"):
+            asyncio.run(
+                run_synthesis_eval(
+                    query_results,
+                    chat=chat,
+                    input_stage="bm25",
+                    max_concurrent=3,
+                )
+            )
+
+        assert set(chat.started) == {"query-0", "query-1", "query-2"}
+        assert chat.finished == ["query-2"]
