@@ -15,14 +15,12 @@ ahead of Waves 1–2 proper, which is why §2 already read as ground truth; §4�
 (Waves 1–2's own design) are now equally ground truth, verified against the
 tree at `4b41c12`, not a plan that shipped unread.
 
-**Wave 3 has now landed in part**, and the part is stated precisely because
-the boundary is not the one §9 implies at first reading: `groundkit/extraction.py`
+**Wave 3 has now landed** in two steps. First came `groundkit/extraction.py`
 (the `ExtractorProtocol` seam, `PdfExtractor`, `HtmlExtractor` and the
 `active_extractors()` registry), the `pdf`/`html` extras, and
-`resolve_citation`'s re-extraction branch are built and tested. The ingest-side
-PDF/HTML **loaders** are not — they need the multi-loader dispatch §9.6
-explicitly declines to design, so building them would have meant guessing at
-exactly the seam that section refuses to guess at.
+`resolve_citation`'s re-extraction branch. The ingest-side PDF/HTML **loaders**
+followed on 2026-12-28, once the multi-loader dispatch §9.6 had left open was
+settled as `CompositeLoader`.
 
 **Wave 4 has now landed** (`5700056`): `ingestion/url_loader.py` fetches an
 http(s) source through the SSRF guard and the redirect refusal §10.3 designed,
@@ -36,7 +34,7 @@ further, closing a gap the original design did not anticipate: a
 credential-shaped query parameter (an API key or token embedded in the URL
 itself) is now refused before the request is made, rather than being fetched
 and potentially logged or snapshotted. §3's status column carries the same
-split — Wave 3's loaders still open, Wave 4 landed.
+split between Wave 3's two steps and Wave 4.
 
 Nothing here overrides SPEC.md or ADR-0016; where this document makes a
 decision neither already contains, it says so and states the alternatives
@@ -124,18 +122,14 @@ loader lands — silently, unless this spec's Wave 1 closes it first.
 |---|---|---|
 | 1 | Persist `source_class`/`extractor`; join them back through `search` and `fetch_chunk` | **landed** (`0bcb417`) |
 | 2 | Extractor-identity check at resolve time; typed `fetch_chunk` verdict (§5) | **landed** (`0bcb417`, `4b41c12`) |
-| 3 | PDF/HTML extractors behind a `pdf`/`html` extra (ADR-0016 decisions 3, 5) | **landed**, except the ingest-side loaders |
+| 3 | PDF/HTML extractors behind a `pdf`/`html` extra (ADR-0016 decisions 3, 5) | **landed**, with the ingest-side loaders on 2026-12-28 |
 | 4 | URL fetching + local snapshot storage (ADR-0016 decision 4) | **landed** (`5700056`) |
 
-Wave 3's exception is not a shortfall against §9 but a consequence of §9.6:
 `groundkit/extraction.py`, both extras and `resolve_citation`'s re-extraction
-branch are built and tested, so an `extracted` citation produced by a
-`pypdf`/`beautifulsoup4` identity this build can run now verifies rather than
-refusing. What is still absent is a `.pdf`/`.html` **loader** reachable from
-`grk ingest`, because routing extensions to loaders within one invocation
-needs the multi-loader dispatch §9.6 declines to design. The practical shape
-of that gap: nothing in-tree yet *produces* an `extracted` document, so the
-re-extraction path is exercised by tests rather than by a live ingest.
+branch landed before the loaders did, because routing extensions to loaders
+within one `grk ingest` invocation needed the dispatch that §9.6 had left open.
+With `CompositeLoader` in place, a local `.pdf` or `.html` file becomes an
+`extracted` document, and a citation into it verifies through that branch.
 
 Wave 4 was named so a reader would find a scheduled gap, not a forgotten one,
 and it has since closed that gap: §10 settled the seams ADR-0016 deliberately
@@ -547,8 +541,7 @@ extractor to register.
       `"drifted"` and not the old generic refusal text.
 - [ ] Waves 3 and 4 were out of this wave's scope: true when Waves 1–2
       shipped, not a durable claim about the current tree — both have since
-      landed (§3). The one piece of Wave 3 still open is the ingest-side
-      PDF/HTML loaders; Wave 4 (URL fetching, snapshot storage) is complete.
+      landed (§3).
 
 ## 7. Risks and open questions
 
@@ -624,8 +617,8 @@ And by running the gates (orchestrator's job, not the spec's):
 ## 9. Wave 3 design — the extractor registry, the PDF/HTML libraries, and re-extraction
 
 This section was written as the design, before the implementation. Everything
-in it except the ingest-side loaders (§9.5, §9.6) is now built and tested in
-`src/groundkit/extraction.py` and `src/groundkit/retrieval/citations.py`; the
+in it is now built and tested in `src/groundkit/extraction.py`,
+`src/groundkit/ingestion/loaders.py` and `src/groundkit/retrieval/citations.py`; the
 text is left in its original design voice rather than rewritten into a
 description, so the reasoning stays legible as reasoning — §3 carries the
 status. It answers, precisely enough that three implementers
@@ -1202,33 +1195,28 @@ SPEC.md §3; which job that is (a new gated suite vs. the default suite with
 the extras installed) is left to the implementer, since it depends on
 `uv.lock`/CI wiring this spec does not own.
 
-### 9.6 What is not decided here
+### 9.6 Multi-loader dispatch
 
-**Multi-loader dispatch is not designed here.** `IngestionPipeline` and
-`Indexer` are wired for exactly one `loader: LoaderProtocol` per run today
-(`ingestion/pipeline.py`, `Indexer.__init__`); routing `.md`/`.txt` to
-`FileLoader`, `.pdf` to a PDF loader, and `.html` to an HTML loader within
-one `grk ingest` invocation needs either a dispatching composite loader or a
-CLI-level per-extension routing decision, neither of which ADR-0016 or the
-four questions this section answers speaks to. Flagged explicitly rather
-than guessed at, per this document's own standing rule (§1's closing
-sentence) that an undecided question gets named, not silently resolved.
+**This was left open and settled on 2026-12-28.** This
+section originally named the question without answering it: `Indexer` takes one
+`loader: LoaderProtocol` per run, so routing `.md`, `.pdf` and `.html` within one
+`grk ingest` needed either a composite loader or a routing decision in the CLI,
+and a directory holding a mix of extensions needed an answer too.
 
-Wave 4 (`5700056`) has since added a precedent worth noting, though it does
-not settle this question. `cli.py`'s `_cmd_ingest` now dispatches on source
-*shape* before constructing a loader — `_is_url_source` routes to
-`_cmd_ingest_url`, everything else to the existing `FileLoader` path — so a
-CLI-level two-way routing decision, made before any path-shaped operation
-touches `source`, already exists and already works. Extension-based routing
-for `.pdf`/`.html` is a narrower version of the same shape (dispatch on a
-string property of `source`, chosen before construction) rather than a
-mechanism this codebase has never built. That makes it a smaller increment
-than an unqualified "not designed" suggests — but it is still a smaller
-increment, not a decision: URL-vs-path is a two-way, mutually exclusive split
-resolved once at the top of `_cmd_ingest`, while `.pdf`/`.html`/`.md`/`.txt`
-routing has to answer what a *directory* ingest does with a mix of
-extensions in one run, which `_is_url_source` never has to, because a URL
-ingest is always single-source. That question is still open.
+The composite loader was chosen, because it leaves `Indexer` and
+`LoaderProtocol` unchanged. `CompositeLoader` maps each lowercase suffix to one
+child loader and refuses two children that claim the same suffix.
+`default_local_loader()` always registers `FileLoader`, and adds `PdfLoader` and
+`HtmlLoader` when their extras are installed.
+
+- **A directory** is walked once for every registered suffix. If an extra is
+  missing, its files are skipped and `grk ingest` logs how many, together with
+  the install command. This narrows §9.5, whose error now applies to a file
+  named directly.
+- **A file named directly** raises `ConfigurationError` when its extra is
+  missing, as §9.5 describes.
+- **A file that cannot be parsed** fails the run after the other files have been
+  stored, which is what already happens for a text file that is not UTF-8.
 
 ## 10. Wave 4 design — snapshot storage and reaching it from `resolve_citation`
 

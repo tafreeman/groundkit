@@ -50,7 +50,7 @@ from groundkit.index.protocols import (
     VectorStoreProtocol,
 )
 from groundkit.ingestion.chunking import RecursiveChunker
-from groundkit.ingestion.loaders import FileLoader
+from groundkit.ingestion.loaders import CompositeLoader, FileLoader, HtmlLoader, PdfLoader
 from groundkit.ingestion.protocols import ChunkerProtocol, LoaderProtocol
 from groundkit.ingestion.url_loader import UrlLoader
 from groundkit.providers.embeddings import (
@@ -546,6 +546,15 @@ class TestLoaderProtocolConformance:
         would catch, for example, ``UrlLoader.load`` losing its ``async``, or
         gaining/losing a parameter relative to ``LoaderProtocol.load``."""
         assert_signature_parity(LoaderProtocol, UrlLoader)
+
+    def test_pdf_loader_matches_loader_protocol(self) -> None:
+        assert_signature_parity(LoaderProtocol, PdfLoader)
+
+    def test_html_loader_matches_loader_protocol(self) -> None:
+        assert_signature_parity(LoaderProtocol, HtmlLoader)
+
+    def test_composite_loader_matches_loader_protocol(self) -> None:
+        assert_signature_parity(LoaderProtocol, CompositeLoader)
 
 
 # ── ChunkerProtocol <- RecursiveChunker ────────────────────────────────────

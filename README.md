@@ -47,8 +47,9 @@ whether an AI's answer is true.
 
 **When not to use it:** groundkit is a command-line tool, a Python library and a
 server you run yourself, not a hosted service, and it has no chat screen. It
-reads Markdown, plain text and web pages (http/https URLs), but it does not yet
-read PDF or HTML files from disk.
+reads Markdown, plain text, web pages (http/https URLs), and local PDF and HTML
+files (with the optional `pdf` and `html` extras), but it does not perform OCR
+on scanned image-only PDFs or read `.docx` files.
 
 ## Key terms
 
@@ -66,9 +67,10 @@ read PDF or HTML files from disk.
 ## What it does
 
 - **Ingest:** `grk ingest` reads files, folders and http(s) URLs into a local
-  index, taking `.md`, `.markdown` and `.txt` files by default and skipping
-  unchanged files when you run it again. A fetched URL is saved as a local copy,
-  so its citations can still be checked later.
+  index, taking `.md`, `.markdown` and `.txt` files by default — plus local
+  `.pdf` and `.html`/`.htm` files when the `pdf` and `html` extras are
+  installed — and skipping unchanged files when you run it again. A fetched URL
+  is saved as a local copy, so its citations can still be checked later.
 - **Storage:** the index lives on disk, with SQLite for text and metadata and
   LanceDB for vectors, so it survives restarts.
 - **Search:** there are three modes, `bm25` (the default), `dense` and `hybrid`,
@@ -318,8 +320,8 @@ the ones you need:
 |---|---|---|
 | `dense` | LanceDB | `--dense` on `ingest`, `serve` and `serve-mcp`; `--mode dense` and `--mode hybrid` |
 | `rerank` | sentence-transformers (and torch, a multi-gigabyte install) | `--rerank` on `eval`, `serve` and `serve-mcp` |
-| `html` | beautifulsoup4 | Ingesting web pages that return HTML, and re-checking HTML citations |
-| `pdf` | pypdf | Re-checking PDF citations (PDF ingest is not built yet) |
+| `html` | beautifulsoup4 | Ingesting local `.html`/`.htm` files and HTML web pages, and re-checking HTML citations |
+| `pdf` | pypdf | Ingesting local `.pdf` files and re-checking PDF citations |
 | `otel` | OpenTelemetry SDK and exporters | Sending traces to a collector |
 
 ```bash
@@ -370,7 +372,8 @@ groundkit at a model somewhere else, and only chat text is redacted.
 These are the ones most likely to affect you, and the full, current list is in
 [KNOWN_LIMITATIONS.md](https://github.com/tafreeman/groundkit/blob/main/KNOWN_LIMITATIONS.md).
 
-- `grk ingest` does not read `.pdf` or `.html` files from disk yet.
+- Local `.pdf` and `.html`/`.htm` ingest requires the optional `pdf` and `html`
+  extras; scanned image-only PDFs without embedded text (OCR) are not supported.
 - Hybrid search cannot answer "nothing found", so it returns its top results
   even when none of them is relevant.
 - Adding `--dense` to an existing BM25-only collection does not add vectors for

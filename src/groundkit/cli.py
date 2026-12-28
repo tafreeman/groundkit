@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 import tempfile
 from pathlib import Path
@@ -82,10 +83,17 @@ from groundkit.evals.echo import (
 from groundkit.evals.golden import default_corpus_dir, default_judgments
 from groundkit.evals.runner import MIN_EVAL_TOP_K, run_eval, write_report
 from groundkit.evals.schema import EvalReport, SynthesisReport
+from groundkit.extraction import html_extractor, pdf_extractor
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
 from groundkit.index.metadata import SQLiteMetadataStore, collection_store_exists
 from groundkit.indexer import Indexer, IndexReport
-from groundkit.ingestion.loaders import FileLoader
+from groundkit.ingestion.loaders import (
+    HTML_EXTENSIONS,
+    PDF_EXTENSIONS,
+    CompositeLoader,
+    default_local_loader,
+)
+from groundkit.ingestion.pipeline import discover_files
 from groundkit.ingestion.url_loader import UrlLoader
 from groundkit.providers.embeddings import INMEMORY_PROVIDER, build_embedder
 from groundkit.providers.judge import FaithfulnessJudge
@@ -127,6 +135,8 @@ if TYPE_CHECKING:
 
 #: Characters of chunk content shown per result in text output.
 _SNIPPET_CHARS: int = 160
+
+logger = logging.getLogger(__name__)
 
 
 #: ``--chat-*`` flags shared by ``answer`` and ``eval --synthesis``, and the
@@ -767,6 +777,10 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
     else:
         base_dir = path.parent
 
+    loader = default_local_loader(allowed_base_dir=base_dir)
+    if not path.is_dir():
+        _raise_if_missing_optional_extra(path, loader)
+
     # SQLiteMetadataStore.open validates the collection name before any
     # path (including the LanceDB directory below) is built from it.
     store = await SQLiteMetadataStore.open(Path(args.index_dir), args.collection)
@@ -777,13 +791,14 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
             embedder, vector_store = await _open_dense_deps(args)
         indexer = Indexer(
             store,
-            FileLoader(allowed_base_dir=base_dir),
+            loader,
             embedder=embedder,
             vector_store=vector_store,
             collection=args.collection,
         )
         if path.is_dir():
             report = await indexer.index_directory(str(path))
+            await _warn_skipped_optional_files(path, loader)
         else:
             report = await indexer.index_source(str(path))
     finally:
@@ -792,6 +807,42 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
 
     print(_format_ingest_report(report, dense=args.dense))
     return 0
+
+
+def _raise_if_missing_optional_extra(path: Path, loader: CompositeLoader) -> None:
+    """Raise :class:`ConfigurationError` with install hint for a single PDF/HTML file
+    whose optional extra is not installed."""
+    suffix = path.suffix.lower()
+    if suffix in loader.supported_extensions:
+        return
+    if suffix in PDF_EXTENSIONS:
+        pdf_extractor()
+    elif suffix in HTML_EXTENSIONS:
+        html_extractor()
+
+
+async def _warn_skipped_optional_files(root: Path, loader: CompositeLoader) -> None:
+    """Log a warning when a directory contains PDF/HTML files skipped due to missing extras."""
+    supported = set(loader.supported_extensions)
+    optional_checks: tuple[tuple[tuple[str, ...], str, str], ...] = (
+        (PDF_EXTENSIONS, "pdf", "pip install groundkit[pdf]"),
+        (HTML_EXTENSIONS, "html", "pip install groundkit[html]"),
+    )
+    for extensions, extra, install_cmd in optional_checks:
+        if any(ext in supported for ext in extensions):
+            continue
+        skipped = await asyncio.to_thread(discover_files, root, extensions)
+        if skipped:
+            ext_list = "/".join(extensions)
+            logger.warning(
+                "Skipped %d %s file(s) in %s because the optional %r extra is not installed: "
+                "install with `%s` to ingest them.",
+                len(skipped),
+                ext_list,
+                root,
+                extra,
+                install_cmd,
+            )
 
 
 async def _cmd_ingest_url(args: argparse.Namespace, source: str) -> int:

@@ -12,16 +12,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 from groundkit.contracts import Document
-from groundkit.errors import IngestionError
+from groundkit.errors import ConfigurationError, IngestionError
+from groundkit.extraction import ExtractorProtocol, html_extractor, pdf_extractor
+from groundkit.ingestion.protocols import LoaderProtocol
 from groundkit.utils.path_safety import ensure_within_base
 
 logger = logging.getLogger(__name__)
 
 #: Extensions this loader accepts when the caller does not override them.
 DEFAULT_EXTENSIONS: tuple[str, ...] = (".md", ".markdown", ".txt")
+
+#: Default extensions handled by :class:`PdfLoader`.
+PDF_EXTENSIONS: tuple[str, ...] = (".pdf",)
+
+#: Default extensions handled by :class:`HtmlLoader`.
+HTML_EXTENSIONS: tuple[str, ...] = (".html", ".htm")
 
 #: Default per-file size cap (10 MiB) — guards against accidentally ingesting
 #: a huge or misnamed-binary file that would blow up chunking/memory.
@@ -139,3 +148,224 @@ class FileLoader:
                 f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
             )
         return path.read_text(encoding="utf-8")
+
+
+class _ExtractedFileLoader:
+    """Shared base for local extracted-format loaders (PDF, HTML).
+
+    Enforces path containment (:func:`ensure_within_base`) and the per-file
+    size cap (``max_bytes``, never truncating) before delegating to a
+    deterministic :class:`~groundkit.extraction.ExtractorProtocol`. Emits
+    ``source_class="extracted"`` documents carrying the runtime extractor
+    identity so :func:`~groundkit.retrieval.citations.resolve_citation` can
+    re-derive offsets identically.
+    """
+
+    def __init__(
+        self,
+        extractor: ExtractorProtocol,
+        *,
+        allowed_base_dir: Path | None = None,
+        extensions: tuple[str, ...],
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        self._extractor = extractor
+        self._base_dir = (allowed_base_dir or _DEFAULT_BASE_DIR).resolve()
+        self._extensions = tuple(ext.lower() for ext in extensions)
+        self._max_bytes = max_bytes
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        """Lowercase, dot-prefixed extensions this loader accepts."""
+        return list(self._extensions)
+
+    @property
+    def allowed_base_dir(self) -> Path:
+        """Resolved containment root every loaded path must fall under."""
+        return self._base_dir
+
+    async def load(self, source: str) -> list[Document]:
+        """Load a single file through the configured extractor.
+
+        Empty and whitespace-only extracted text returns ``[]`` with a warning.
+
+        Args:
+            source: Path to the file, relative or absolute.
+
+        Returns:
+            A list containing zero or one ``extracted``-class :class:`Document`.
+
+        Raises:
+            IngestionError: ``source`` escapes ``allowed_base_dir``, has an
+                unsupported extension, does not exist, is not a regular file,
+                exceeds ``max_bytes``, or fails extraction.
+        """
+        try:
+            path = ensure_within_base(source, self._base_dir)
+        except ValueError as exc:
+            raise IngestionError(str(exc)) from exc
+
+        if path.suffix.lower() not in self._extensions:
+            raise IngestionError(
+                f"Unsupported extension {path.suffix!r} for {source!r} "
+                f"(expected one of {self._extensions})"
+            )
+
+        try:
+            await asyncio.to_thread(self._validate_file, path)
+        except IngestionError:
+            raise
+        except OSError as exc:
+            raise IngestionError(f"Failed to read {source!r}: {exc}") from exc
+
+        content = await self._extractor.extract(path)
+        if not content.strip():
+            logger.warning("Empty or whitespace-only extracted text: %s", source)
+            return []
+
+        return [
+            Document(
+                source=str(path),
+                content=content,
+                source_class="extracted",
+                extractor=self._extractor.identity,
+                metadata={
+                    "file_name": path.name,
+                    "file_extension": path.suffix,
+                },
+            )
+        ]
+
+    def _validate_file(self, path: Path) -> None:
+        """Validate existence, file type, and size cap synchronously.
+
+        Never truncates oversized files: partial extraction would corrupt
+        character offsets for :func:`~groundkit.retrieval.citations.resolve_citation`.
+        """
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
+        if not path.is_file():
+            raise IsADirectoryError(f"Not a file: {path}")
+        size = path.stat().st_size
+        if size > self._max_bytes:
+            raise IngestionError(
+                f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
+            )
+
+
+class PdfLoader(_ExtractedFileLoader):
+    """Load a single local ``.pdf`` file via :func:`~groundkit.extraction.pdf_extractor`.
+
+    Satisfies :class:`~groundkit.ingestion.protocols.LoaderProtocol`.
+
+    Raises:
+        ConfigurationError: If the optional ``pdf`` extra is not installed.
+    """
+
+    def __init__(
+        self,
+        allowed_base_dir: Path | None = None,
+        extensions: tuple[str, ...] = PDF_EXTENSIONS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        super().__init__(
+            pdf_extractor(),
+            allowed_base_dir=allowed_base_dir,
+            extensions=extensions,
+            max_bytes=max_bytes,
+        )
+
+
+class HtmlLoader(_ExtractedFileLoader):
+    """Load a single local ``.html`` or ``.htm`` file via
+    :func:`~groundkit.extraction.html_extractor`.
+
+    Satisfies :class:`~groundkit.ingestion.protocols.LoaderProtocol`.
+
+    Raises:
+        ConfigurationError: If the optional ``html`` extra is not installed.
+    """
+
+    def __init__(
+        self,
+        allowed_base_dir: Path | None = None,
+        extensions: tuple[str, ...] = HTML_EXTENSIONS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        super().__init__(
+            html_extractor(),
+            allowed_base_dir=allowed_base_dir,
+            extensions=extensions,
+            max_bytes=max_bytes,
+        )
+
+
+class CompositeLoader:
+    """Dispatch local file loads to child loaders by lowercase file suffix.
+
+    Satisfies :class:`~groundkit.ingestion.protocols.LoaderProtocol`.
+
+    Args:
+        loaders: Child loaders to combine. Each child's
+            ``supported_extensions`` must be disjoint (case-insensitively).
+
+    Raises:
+        ValueError: If two child loaders (or one child loader twice) claim the
+            same extension.
+    """
+
+    def __init__(self, loaders: Sequence[LoaderProtocol]) -> None:
+        by_extension: dict[str, LoaderProtocol] = {}
+        for loader in loaders:
+            for ext in loader.supported_extensions:
+                normalized = ext.lower()
+                if normalized in by_extension:
+                    raise ValueError(
+                        f"Duplicate extension {normalized!r} registered in CompositeLoader"
+                    )
+                by_extension[normalized] = loader
+        self._by_extension = by_extension
+        self._extensions = tuple(sorted(by_extension))
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        """Sorted union of lowercase extensions accepted by child loaders."""
+        return list(self._extensions)
+
+    async def load(self, source: str) -> list[Document]:
+        """Dispatch ``source`` to the child loader registered for its suffix.
+
+        Raises:
+            IngestionError: If no child loader handles ``source``'s suffix, or
+                if the selected child loader raises :class:`IngestionError`.
+        """
+        suffix = Path(source).suffix.lower()
+        loader = self._by_extension.get(suffix)
+        if loader is None:
+            raise IngestionError(
+                f"Unsupported extension {Path(source).suffix!r} for {source!r} "
+                f"(expected one of {self._extensions})"
+            )
+        return await loader.load(source)
+
+
+def default_local_loader(
+    allowed_base_dir: Path | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> CompositeLoader:
+    """Build the default local-file :class:`CompositeLoader`.
+
+    Always registers :class:`FileLoader` (``.md``, ``.markdown``, ``.txt``).
+    Lazily probes :class:`PdfLoader` and :class:`HtmlLoader`, registering each
+    when its optional extra is installed and catching only
+    :class:`ConfigurationError`.
+    """
+    loaders: list[LoaderProtocol] = [
+        FileLoader(allowed_base_dir=allowed_base_dir, max_bytes=max_bytes),
+    ]
+    for loader_cls in (PdfLoader, HtmlLoader):
+        try:
+            loaders.append(loader_cls(allowed_base_dir=allowed_base_dir, max_bytes=max_bytes))
+        except ConfigurationError:
+            continue
+    return CompositeLoader(loaders)

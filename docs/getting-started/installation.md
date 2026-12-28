@@ -83,10 +83,11 @@ example `pip install "groundkit[dense]"`, or from a clone with `uv sync --extra 
     uv sync --extra pdf --extra html
     ```
 
-    These extras add `pypdf` and `beautifulsoup4`, which support citation verification
-    for PDF and HTML sources. `grk ingest` does not yet read local `.pdf` or
-    `.html` files; see [Known limitations](../limitations.md) and
-    [Extracted and remote source loaders](../specs/loaders-extracted-and-remote-sources.md).
+    These extras add `pypdf` and `beautifulsoup4`, which `grk ingest` uses to read local
+    `.pdf`, `.html` and `.htm` files, and which re-extract the same text when a citation
+    into one of them is checked. Without the extra, a folder ingest skips those files and
+    logs a warning, while naming one directly stops with an error that gives the install
+    command. A scanned PDF with no text layer is skipped, because groundkit does no OCR.
     The `html` extra is also what allows `grk ingest <url>` to ingest a page that returns
     HTML, because the same extractor strips the tags. Without it, ingestion refuses an
     HTML response with an error, while plain-text responses do not need any extra.
