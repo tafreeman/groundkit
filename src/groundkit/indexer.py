@@ -34,18 +34,23 @@ import asyncio
 import hashlib
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from groundkit import snapshots
 from groundkit.config import ChunkingConfig
-from groundkit.errors import ConfigurationError, IngestionError
+from groundkit.errors import ConfigurationError, IngestionError, StorageError
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.dense import verify_dense_side_present
+from groundkit.index.protocols import (
+    BatchMetadataStoreProtocol,
+    BatchVectorStoreProtocol,
+    DocumentReplacement,
+)
 from groundkit.ingestion.chunking import RecursiveChunker
 from groundkit.ingestion.pipeline import DEFAULT_MAX_CONCURRENT, discover_files
 from groundkit.telemetry import get_tracer, span_attributes
@@ -67,6 +72,18 @@ logger = logging.getLogger(__name__)
 #: ADR-0022 decision 5 names, has never existed; the two real entry points
 #: below are what it actually describes).
 tracer = get_tracer()
+
+#: Default micro-batch document budget for :meth:`Indexer.index_directory`.
+#: Chosen as a multiple of :attr:`~groundkit.config.EmbeddingConfig.batch_size`
+#: (32) so small 1- and 2-chunk files pack full HTTP embedding batches while
+#: keeping per-wave memory bounded.
+DEFAULT_BATCH_DOCUMENTS: Final[int] = 64
+
+#: Default micro-batch chunk budget for :meth:`Indexer.index_directory`.
+#: Splits waves of large multi-chunk documents into bounded embedding and
+#: storage flushes (a single document exceeding this budget still flushes on
+#: its own).
+DEFAULT_BATCH_CHUNKS: Final[int] = 256
 
 
 def _is_url_source(source: str) -> bool:
@@ -158,6 +175,25 @@ class _SourceOutcome:
     vectors_deleted: int = 0
 
 
+@dataclass(frozen=True)
+class _PreparedDocument:
+    """One loaded, fingerprinted, and chunked document ready for batch persistence."""
+
+    doc: Document
+    doc_hash: str
+    chunks: list[Chunk]
+
+
+@dataclass(frozen=True)
+class _PreparedSource:
+    """Outcome of preparing one source inside a directory micro-batch."""
+
+    documents: list[_PreparedDocument] = field(default_factory=list)
+    documents_skipped: int = 0
+    documents_pruned: int = 0
+    vectors_deleted: int = 0
+
+
 class Indexer:
     """Ingest sources into the persisted index, incrementally.
 
@@ -233,7 +269,13 @@ class Indexer:
         vector_store: VectorStoreProtocol | None = None,
         collection: str | None = None,
         snapshot_dir: Path | None = None,
+        max_batch_documents: int = DEFAULT_BATCH_DOCUMENTS,
+        max_batch_chunks: int = DEFAULT_BATCH_CHUNKS,
     ) -> None:
+        if max_batch_documents < 1:
+            raise ValueError(f"max_batch_documents must be >= 1, got {max_batch_documents}")
+        if max_batch_chunks < 1:
+            raise ValueError(f"max_batch_chunks must be >= 1, got {max_batch_chunks}")
         # The dense pair is validated at construction, not discovered
         # mid-ingest: half a dense path is always a caller bug, and each
         # half fails differently (see the messages), so name the missing one.
@@ -267,6 +309,8 @@ class Indexer:
         # so cleanup is this class's job, and a collection that never
         # ingested a URL pays nothing for it.
         self._snapshot_dir = snapshot_dir
+        self._max_batch_documents = max_batch_documents
+        self._max_batch_chunks = max_batch_chunks
         # True once this instance has successfully bound the collection
         # manifest; see _ensure_manifest for why binding waits for the
         # first real dense write instead of happening here or at run start.
@@ -449,30 +493,70 @@ class Indexer:
 
         semaphore = asyncio.Semaphore(max_concurrent)
 
-        async def _one(path: Path) -> _SourceOutcome:
+        async def _prepare_one(path: Path) -> _PreparedSource:
             async with semaphore:
-                return await self._process(str(path))
-
-        # return_exceptions=True: a bare gather propagates the first failure
-        # immediately and cancels every in-flight sibling, which can land a
-        # CancelledError between a sibling's dense write and its SQLite
-        # commit — the one window the ordering invariant above cannot make
-        # self-healing, since the interrupted document never gets to record
-        # that it is mid-write. Letting every _process finish or fail on its
-        # own costs nothing (the failure still propagates, below) and leaves
-        # no torn write behind.
-        settled = await asyncio.gather(*(_one(path) for path in files), return_exceptions=True)
+                return await self._prepare_source(str(path))
 
         outcomes: list[_SourceOutcome] = []
+        # Raised only after every wave has run, so one unreadable file or failed
+        # batch never stops the files after it from being indexed.
         first_error: BaseException | None = None
-        for result in settled:
-            if isinstance(result, BaseException):
-                # files is path-sorted and gather resolves in argument order,
-                # so "first" is deterministic across runs.
-                if first_error is None:
-                    first_error = result
-            else:
-                outcomes.append(result)
+        # Process files in bounded waves of max_batch_documents, flushing each
+        # wave before loading the next so peak memory stays bounded.
+        for start in range(0, len(files), self._max_batch_documents):
+            wave = files[start : start + self._max_batch_documents]
+            # return_exceptions=True: a bare gather propagates the first failure
+            # immediately and cancels every in-flight sibling. Letting every
+            # sibling in the wave settle preserves deterministic path-ordered
+            # error propagation and ensures completed siblings are not abandoned
+            # mid-flight.
+            settled = await asyncio.gather(
+                *(_prepare_one(path) for path in wave), return_exceptions=True
+            )
+
+            prepared_docs: list[_PreparedDocument] = []
+            wave_skipped = 0
+            wave_pruned = 0
+            wave_vectors_deleted = 0
+            for result in settled:
+                if isinstance(result, BaseException):
+                    # files is path-sorted and gather resolves in argument order,
+                    # so "first" is deterministic across runs.
+                    if first_error is None:
+                        first_error = result
+                else:
+                    prepared_docs.extend(result.documents)
+                    wave_skipped += result.documents_skipped
+                    wave_pruned += result.documents_pruned
+                    wave_vectors_deleted += result.vectors_deleted
+
+            wave_indexed = 0
+            wave_chunks = 0
+            wave_vectors_written = 0
+            if prepared_docs:
+                for batch in _partition_by_chunk_budget(prepared_docs, self._max_batch_chunks):
+                    try:
+                        written, deleted = await self._persist_batch(batch)
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                    wave_indexed += len(batch)
+                    wave_chunks += sum(len(item.chunks) for item in batch)
+                    wave_vectors_written += written
+                    wave_vectors_deleted += deleted
+
+            outcomes.append(
+                _SourceOutcome(
+                    documents_indexed=wave_indexed,
+                    documents_skipped=wave_skipped,
+                    chunks_written=wave_chunks,
+                    documents_pruned=wave_pruned,
+                    vectors_written=wave_vectors_written,
+                    vectors_deleted=wave_vectors_deleted,
+                )
+            )
+
         if first_error is not None:
             raise first_error
 
@@ -709,6 +793,121 @@ class Indexer:
             await self._remove_snapshot(old_id)
         return vectors_written, vectors_deleted
 
+    async def _persist_batch(self, items: list[_PreparedDocument]) -> tuple[int, int]:
+        """Write a micro-batch of changed documents — dense first, SQLite last.
+
+        Preserves the exact same durability and ordering invariants as
+        :meth:`_persist_document` across the entire micro-batch:
+
+        - On dense-enabled runs, all chunks in the batch are concatenated into
+          one :meth:`embedder.embed` call, the returned vectors are sliced back
+          to each document, the collection manifest is bound via
+          :meth:`_ensure_manifest` after embedding succeeds and before the first
+          vector-store mutation, any same-ID colliding prior vectors are deleted
+          before :meth:`vector_store.add`, all new vectors are appended in one
+          :meth:`vector_store.add` call, and non-colliding replaced prior
+          vectors are deleted before SQLite commits.
+        - SQLite writes all documents and chunks in one transaction via
+          :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol` when
+          supported, falling back to :meth:`replace_document` per document for
+          custom stores or minimal test doubles.
+        - Best-effort :meth:`_remove_snapshot` cleanup for replaced document
+          IDs runs only after the SQLite commit succeeds.
+
+        Returns:
+            ``(vectors_written, vectors_deleted)`` for the micro-batch.
+        """
+        if not items:
+            return 0, 0
+
+        vectors_written = vectors_deleted = 0
+        embedder = self._embedder
+        vector_store = self._vector_store
+        dense = embedder is not None and vector_store is not None
+
+        old_ids: list[str | None] = [None] * len(items)
+        if dense or self._snapshot_dir is not None:
+            seen_source_doc_id: dict[str, str] = {}
+            for i, item in enumerate(items):
+                if item.doc.source in seen_source_doc_id:
+                    old_ids[i] = seen_source_doc_id[item.doc.source]
+                else:
+                    old_ids[i] = await self._store.get_document_id(item.doc.source)
+                seen_source_doc_id[item.doc.source] = item.doc.document_id
+
+        new_ids = {item.doc.document_id for item in items}
+
+        if embedder is not None and vector_store is not None:
+            all_chunks: list[Chunk] = []
+            doc_slices: list[tuple[int, int]] = []
+            for item in items:
+                slice_start = len(all_chunks)
+                all_chunks.extend(item.chunks)
+                doc_slices.append((slice_start, len(all_chunks)))
+
+            colliding_ids = [
+                old_id for old_id in old_ids if old_id is not None and old_id in new_ids
+            ]
+            replaced_ids = [
+                old_id for old_id in old_ids if old_id is not None and old_id not in new_ids
+            ]
+
+            if all_chunks:
+                all_embeddings = await embedder.embed([chunk.content for chunk in all_chunks])
+                if len(all_embeddings) != len(all_chunks):
+                    raise StorageError(
+                        f"chunks ({len(all_chunks)}) and embeddings ({len(all_embeddings)}) "
+                        "must have the same length"
+                    )
+                await self._ensure_manifest(embedder)
+                if colliding_ids:
+                    vectors_deleted += await _delete_vectors(vector_store, colliding_ids)
+                # Slice returned vectors back to each document to verify per-document
+                # alignment while keeping one batched vector_store.add call.
+                ordered_chunks: list[Chunk] = []
+                ordered_embeddings: list[list[float]] = []
+                for item, (slice_start, slice_end) in zip(items, doc_slices, strict=True):
+                    doc_embeddings = all_embeddings[slice_start:slice_end]
+                    ordered_chunks.extend(item.chunks)
+                    ordered_embeddings.extend(doc_embeddings)
+                await vector_store.add(ordered_chunks, ordered_embeddings)
+                vectors_written = len(ordered_embeddings)
+                if replaced_ids:
+                    vectors_deleted += await _delete_vectors(vector_store, replaced_ids)
+            elif colliding_ids or replaced_ids:
+                vectors_deleted += await _delete_vectors(
+                    vector_store, [*colliding_ids, *replaced_ids]
+                )
+
+        replacements = [
+            DocumentReplacement(
+                source=item.doc.source,
+                document_id=item.doc.document_id,
+                content_hash=item.doc_hash,
+                chunks=item.chunks,
+                source_class=item.doc.source_class,
+                extractor=item.doc.extractor,
+            )
+            for item in items
+        ]
+        if isinstance(self._store, BatchMetadataStoreProtocol):
+            await self._store.replace_documents(replacements)
+        else:
+            for rep in replacements:
+                await self._store.replace_document(
+                    source=rep.source,
+                    document_id=rep.document_id,
+                    content_hash=rep.content_hash,
+                    chunks=rep.chunks,
+                    source_class=rep.source_class,
+                    extractor=rep.extractor,
+                )
+
+        for old_id in old_ids:
+            if old_id is not None and old_id not in new_ids:
+                await self._remove_snapshot(old_id)
+        return vectors_written, vectors_deleted
+
     async def _remove_snapshot(self, document_id: str) -> None:
         """Unlink one document's snapshot, if this collection stores any.
 
@@ -861,6 +1060,44 @@ class Indexer:
             vectors_deleted += vectors
         return pruned, vectors_deleted
 
+    async def _prepare_source(self, source: str) -> _PreparedSource:
+        """Load, hash-compare, prune emptied source, and chunk off the event loop."""
+        try:
+            documents = await self._loader.load(source)
+        except IngestionError:
+            raise
+        except Exception as exc:
+            # Sanitized like IngestionPipeline's twin site: a URL source may
+            # carry a credential the loader never got far enough to refuse.
+            raise IngestionError(f"Loader failed for {sanitize_url(source)!r}: {exc}") from exc
+
+        if not documents:
+            pruned, vectors_deleted = await self._prune_emptied_source(source)
+            return _PreparedSource(documents_pruned=pruned, vectors_deleted=vectors_deleted)
+
+        prepared: list[_PreparedDocument] = []
+        skipped = 0
+        for doc in documents:
+            doc_hash = _processing_fingerprint(doc, self._chunker, self._chunking_config)
+            stored = await self._store.get_document_hash(doc.source)
+            if stored == doc_hash:
+                logger.debug("Unchanged, skipping: %s", doc.source)
+                await self._remove_snapshot(doc.document_id)
+                skipped += 1
+                continue
+
+            try:
+                chunks = await asyncio.to_thread(
+                    self._chunker.chunk, doc, config=self._chunking_config
+                )
+            except Exception as exc:
+                raise IngestionError(
+                    f"Chunking failed for document {doc.document_id}: {exc}"
+                ) from exc
+
+            prepared.append(_PreparedDocument(doc=doc, doc_hash=doc_hash, chunks=chunks))
+        return _PreparedSource(documents=prepared, documents_skipped=skipped)
+
     async def _process(self, source: str) -> _SourceOutcome:
         """Load, hash-compare, chunk, embed (dense path), and persist one source.
 
@@ -914,7 +1151,9 @@ class Indexer:
                 continue
 
             try:
-                chunks = self._chunker.chunk(doc, config=self._chunking_config)
+                chunks = await asyncio.to_thread(
+                    self._chunker.chunk, doc, config=self._chunking_config
+                )
             except Exception as exc:
                 raise IngestionError(
                     f"Chunking failed for document {doc.document_id}: {exc}"
@@ -978,6 +1217,44 @@ class Indexer:
                 logger.info("Emptied source, pruning stored document: %s", source)
                 return 1, vectors_deleted
         return 0, 0
+
+
+def _partition_by_chunk_budget(
+    docs: list[_PreparedDocument], max_batch_chunks: int
+) -> list[list[_PreparedDocument]]:
+    """Split ``docs`` into contiguous sub-batches bounded by ``max_batch_chunks``.
+
+    A single document whose chunk count exceeds ``max_batch_chunks`` is placed
+    in its own single-document batch rather than dropped or split across
+    transactions.
+    """
+    batches: list[list[_PreparedDocument]] = []
+    current: list[_PreparedDocument] = []
+    current_chunks = 0
+    for doc in docs:
+        doc_chunks = len(doc.chunks)
+        if current and current_chunks + doc_chunks > max_batch_chunks:
+            batches.append(current)
+            current = []
+            current_chunks = 0
+        current.append(doc)
+        current_chunks += doc_chunks
+    if current:
+        batches.append(current)
+    return batches
+
+
+async def _delete_vectors(vector_store: VectorStoreProtocol, document_ids: list[str]) -> int:
+    """Delete vectors for ``document_ids``, using batch delete when supported."""
+    if not document_ids:
+        return 0
+    unique_ids = list(dict.fromkeys(document_ids))
+    if isinstance(vector_store, BatchVectorStoreProtocol):
+        return await vector_store.delete_many(unique_ids)
+    total = 0
+    for doc_id in unique_ids:
+        total += await vector_store.delete(doc_id)
+    return total
 
 
 def _aggregate(outcomes: list[_SourceOutcome]) -> _SourceOutcome:

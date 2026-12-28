@@ -8,6 +8,7 @@ and ``metadata_filter`` must actually filter.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
@@ -293,6 +294,39 @@ class DocumentRecordStoreProtocol(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class DocumentReplacement:
+    """One document and its chunks to atomically replace in a batch.
+
+    Carries the exact same fields as
+    :meth:`MetadataStoreProtocol.replace_document` so a batch-capable store
+    can commit an entire micro-batch inside one transaction.
+    """
+
+    source: str
+    document_id: str
+    content_hash: str
+    chunks: list[Chunk]
+    source_class: SourceClass = "text"
+    extractor: str | None = None
+
+
+@runtime_checkable
+class BatchMetadataStoreProtocol(Protocol):
+    """Optional capability: a metadata store that replaces multiple documents in one transaction.
+
+    Deliberately not a required member of :class:`MetadataStoreProtocol`
+    (following :class:`DocumentRecordStoreProtocol`'s pattern) so custom
+    stores and minimal test doubles remain valid without implementing batch
+    writes; callers detect this protocol at runtime and fall back to
+    :meth:`MetadataStoreProtocol.replace_document`.
+    """
+
+    async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
+        """Atomically replace every document and its chunks in ``replacements`` in one commit."""
+        ...
+
+
 @runtime_checkable
 class VectorStoreProtocol(Protocol):
     """Dense vector store.
@@ -338,6 +372,20 @@ class VectorStoreProtocol(Protocol):
 
     async def delete(self, document_id: str) -> int:
         """Delete all vectors for a document. Returns deleted count."""
+        ...
+
+
+@runtime_checkable
+class BatchVectorStoreProtocol(Protocol):
+    """Optional capability: a vector store that deletes multiple documents in one call.
+
+    Deliberately not a required member of :class:`VectorStoreProtocol` so
+    custom stores and minimal test doubles remain valid; callers detect this
+    protocol at runtime and fall back to :meth:`VectorStoreProtocol.delete`.
+    """
+
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every id in ``document_ids``. Returns total deleted count."""
         ...
 
 

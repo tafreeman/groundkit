@@ -330,6 +330,26 @@ def _build_delete_predicate(document_id: str) -> str:
     return f"document_id = '{escaped}'"
 
 
+def _build_delete_many_predicate(document_ids: list[str]) -> str:
+    """Build a LanceDB delete predicate for multiple ``document_ids``.
+
+    Every ID is validated via :func:`_validate_document_id` before reaching
+    the SQL expression, deduplicated in input order.
+    """
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for doc_id in document_ids:
+        _validate_document_id(doc_id)
+        if doc_id not in seen:
+            seen.add(doc_id)
+            unique_ids.append(doc_id)
+    if len(unique_ids) == 1:
+        escaped = unique_ids[0].replace("'", "''")
+        return f"document_id = '{escaped}'"
+    literals = ", ".join(f"'{doc_id.replace(chr(39), chr(39) * 2)}'" for doc_id in unique_ids)
+    return f"document_id IN ({literals})"
+
+
 class InMemoryVectorStore:
     """Pure-Python in-memory vector store — the dev/test double (ADR-0001 promote decision).
 
@@ -469,6 +489,30 @@ class InMemoryVectorStore:
         removed = 0
         for chunk, vector in zip(self._chunks, self._vectors, strict=True):
             if chunk.document_id == document_id:
+                removed += 1
+            else:
+                kept_chunks.append(chunk)
+                kept_vectors.append(vector)
+        self._chunks = kept_chunks
+        self._vectors = kept_vectors
+        return removed
+
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every id in ``document_ids`` in one pass.
+
+        Raises:
+            StorageError: Any ID fails :func:`_validate_document_id`.
+        """
+        for doc_id in document_ids:
+            _validate_document_id(doc_id)
+        if not document_ids:
+            return 0
+        targets = set(document_ids)
+        kept_chunks: list[Chunk] = []
+        kept_vectors: list[list[float]] = []
+        removed = 0
+        for chunk, vector in zip(self._chunks, self._vectors, strict=True):
+            if chunk.document_id in targets:
                 removed += 1
             else:
                 kept_chunks.append(chunk)
@@ -890,6 +934,23 @@ class LanceDBVectorStore:
                 :func:`_build_delete_predicate`).
         """
         predicate = _build_delete_predicate(document_id)
+        async with self._lock:
+            if self._table is None:
+                return 0
+            before = await asyncio.to_thread(self._table.count_rows)
+            await asyncio.to_thread(self._table.delete, predicate)
+            after = await asyncio.to_thread(self._table.count_rows)
+        return int(before) - int(after)
+
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every id in ``document_ids`` in one table delete.
+
+        Raises:
+            StorageError: Any ID fails :func:`_validate_document_id`.
+        """
+        if not document_ids:
+            return 0
+        predicate = _build_delete_many_predicate(document_ids)
         async with self._lock:
             if self._table is None:
                 return 0

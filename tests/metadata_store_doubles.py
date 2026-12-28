@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
     from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
     from groundkit.index.metadata import SQLiteMetadataStore
-    from groundkit.index.protocols import DocumentRecord
+    from groundkit.index.protocols import DocumentRecord, DocumentReplacement
 
 
 def _refuse(store: object, member: str) -> NotImplementedError:
@@ -237,6 +237,9 @@ class DelegatingMetadataStore:
             source_class=source_class,
             extractor=extractor,
         )
+
+    async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
+        await self._inner.replace_documents(replacements)
 
     async def get_chunks(self) -> list[Chunk]:
         return await self._inner.get_chunks()
