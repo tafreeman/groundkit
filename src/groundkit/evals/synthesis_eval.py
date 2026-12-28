@@ -79,8 +79,9 @@ judge template is read off the judge itself, never taken from a caller.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from groundkit.errors import JudgeError, SynthesisError
 from groundkit.evals.schema import SynthesisReport
@@ -94,6 +95,17 @@ if TYPE_CHECKING:
     from groundkit.evals.schema import StageName
     from groundkit.providers.judge import FaithfulnessJudge
     from groundkit.providers.protocols import ChatProtocol
+
+
+#: Default concurrency limit for per-query synthesis and judge passes.
+DEFAULT_SYNTHESIS_MAX_CONCURRENT: int = 8
+
+
+class _QueryOutcome(NamedTuple):
+    """Immutable outcome of synthesizing (and optionally judging) one query."""
+
+    synthesis: Literal["answered", "abstained", "rejected"]
+    judge: Literal["faithful", "unfaithful", "error"] | None = None
 
 
 def hash_prompt_template(template: str) -> str:
@@ -114,6 +126,40 @@ def hash_prompt_template(template: str) -> str:
     return hashlib.sha256(template.encode("utf-8")).hexdigest()
 
 
+async def _evaluate_query(
+    query: str,
+    results: Sequence[RetrievalResult],
+    *,
+    synthesizer: Synthesizer,
+    judge: FaithfulnessJudge | None,
+    semaphore: asyncio.Semaphore,
+) -> _QueryOutcome:
+    """Synthesize (and optionally judge) one query under ``semaphore``."""
+    async with semaphore:
+        try:
+            synthesized = await synthesizer.synthesize(query, results)
+        except SynthesisError:
+            return _QueryOutcome(synthesis="rejected")
+
+        synthesis_outcome: Literal["answered", "abstained"] = (
+            "answered" if synthesized.citations else "abstained"
+        )
+
+        if judge is None:
+            return _QueryOutcome(synthesis=synthesis_outcome)
+
+        sources = [result.content for result in results]
+        try:
+            verdict = await judge.judge(query=query, answer=synthesized.answer, sources=sources)
+        except JudgeError:
+            return _QueryOutcome(synthesis=synthesis_outcome, judge="error")
+
+        return _QueryOutcome(
+            synthesis=synthesis_outcome,
+            judge="faithful" if verdict.faithful else "unfaithful",
+        )
+
+
 async def run_synthesis_eval(
     query_results: Sequence[tuple[str, Sequence[RetrievalResult]]],
     *,
@@ -121,6 +167,7 @@ async def run_synthesis_eval(
     input_stage: StageName,
     judge: FaithfulnessJudge | None = None,
     synthesis_prompt_template: str = DEFAULT_SYNTHESIS_PROMPT,
+    max_concurrent: int = DEFAULT_SYNTHESIS_MAX_CONCURRENT,
 ) -> SynthesisReport:
     """Synthesize an answer for every ``(query, results)`` pair, judging each if asked.
 
@@ -139,6 +186,12 @@ async def run_synthesis_eval(
     keep it in agreement with the judge's real one; that is the hand-maintained
     parity ``tests/test_protocol_conformance.py`` exists to argue against, so
     the argument is gone rather than documented.
+
+    Per-query synthesis and judge calls execute concurrently under an
+    ``asyncio.Semaphore(max_concurrent)`` bound and settle via
+    ``asyncio.gather(..., return_exceptions=True)`` so tallies and error
+    propagation stay deterministic in ``query_results`` order without leaving
+    detached sibling tasks behind on failure.
 
     Args:
         query_results: One entry per judgment: the query text and the
@@ -165,15 +218,43 @@ async def run_synthesis_eval(
         synthesis_prompt_template: Template the internal ``Synthesizer``
             renders; also what :attr:`SynthesisReport.synthesis_prompt_hash`
             hashes.
+        max_concurrent: Maximum number of queries synthesized/judged
+            concurrently. Must be at least ``1``; pass ``1`` to force serial
+            execution (e.g. for strict provider rate limits or yielding FIFO
+            test doubles).
 
     Returns:
         The completed :class:`~groundkit.evals.schema.SynthesisReport`.
 
     Raises:
+        ValueError: ``max_concurrent`` is less than ``1``.
         ChatError: Propagated unmodified from ``chat`` (via ``synthesizer``
             or ``judge``) — a provider failure is not a per-query outcome.
+            Raised only after every in-flight sibling task has settled, in
+            ``query_results`` order.
     """
+    if max_concurrent < 1:
+        raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
+
     synthesizer = Synthesizer(chat, prompt_template=synthesis_prompt_template)
+    semaphore = asyncio.Semaphore(max_concurrent)
+
+    # return_exceptions=True so a ChatError on one query lets in-flight
+    # siblings settle cleanly rather than detaching them, and iterating
+    # `settled` below raises the first failure in `query_results` order.
+    settled = await asyncio.gather(
+        *(
+            _evaluate_query(
+                query,
+                results,
+                synthesizer=synthesizer,
+                judge=judge,
+                semaphore=semaphore,
+            )
+            for query, results in query_results
+        ),
+        return_exceptions=True,
+    )
 
     answered_count = 0
     abstained_count = 0
@@ -183,30 +264,25 @@ async def run_synthesis_eval(
     unfaithful_count = 0
     judge_error_count = 0
 
-    for query, results in query_results:
-        try:
-            synthesized = await synthesizer.synthesize(query, results)
-        except SynthesisError:
-            rejected_count += 1
-            continue
+    for outcome in settled:
+        if isinstance(outcome, BaseException):
+            raise outcome
 
-        if synthesized.citations:
+        if outcome.synthesis == "answered":
             answered_count += 1
-        else:
+        elif outcome.synthesis == "abstained":
             abstained_count += 1
+        else:
+            rejected_count += 1
 
-        if judge is not None:
+        if outcome.judge is not None:
             judged_count += 1
-            sources = [result.content for result in results]
-            try:
-                verdict = await judge.judge(query=query, answer=synthesized.answer, sources=sources)
-            except JudgeError:
-                judge_error_count += 1
-                continue
-            if verdict.faithful:
+            if outcome.judge == "faithful":
                 faithful_count += 1
-            else:
+            elif outcome.judge == "unfaithful":
                 unfaithful_count += 1
+            else:
+                judge_error_count += 1
 
     run_judge = judge is not None
     return SynthesisReport(
