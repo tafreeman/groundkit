@@ -105,15 +105,13 @@ numbered and in place rather than being quietly deleted: an amendment that
 disappears once it stops being convenient would be the same kind of silent
 shortfall this section exists to prevent.
 
-1. **PDF/HTML ingestion is not reachable from `grk ingest`.** The
-   deterministic extractors, the extractor-identity binding, and resolve-time
-   citation re-verification all shipped (behind the `pdf` and `html` extras,
-   ADR-0016). What did not is the ingest-side loader: routing `.pdf`/`.html`
-   to a different loader inside one `grk ingest` invocation needs multi-loader
-   dispatch, which `docs/specs/loaders-extracted-and-remote-sources.md` §9.6
-   deliberately declines to design rather than guess at. Consequence, stated
-   plainly: nothing in-tree yet *produces* an `extracted` document, so that
-   verification path is proven by tests rather than by a live ingest.
+1. **PDF/HTML ingestion shipped 2026-12-28, so it is no longer a gap.** The
+   extractors, the extractor-identity binding and resolve-time citation
+   re-verification shipped first (behind the `pdf` and `html` extras,
+   ADR-0016), and until this date nothing in-tree produced an `extracted`
+   document. `grk ingest` now routes `.pdf`, `.html` and `.htm` files to their
+   own loaders through `CompositeLoader`, as described in
+   `docs/specs/loaders-extracted-and-remote-sources.md` §9.6.
 2. **URL ingestion and snapshot storage shipped 2026-08-17 (commit
    `5700056`), one day after this section's original date — no longer a
    gap.** `grk ingest` now accepts an http(s) URL: `UrlLoader` fetches it

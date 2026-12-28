@@ -20,8 +20,9 @@ groundkit is for engineers who need a retrieval component under an AI assistant,
 support tool or a search feature, including one that connects an assistant like
 Claude over **MCP** (Model Context Protocol, the standard AI assistants use to call
 external tools). Today you can point it at a folder of Markdown or text files, or
-at a URL, and get verifiable search results. Ingesting local PDF or HTML files is
-not built yet; see [Known limitations](limitations.md).
+at a URL, and get verifiable search results. It also reads local PDF and HTML files
+once you install the `pdf` and `html` extras; see
+[Installation](getting-started/installation.md).
 
 ## What it does
 

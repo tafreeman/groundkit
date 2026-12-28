@@ -13,6 +13,10 @@ it scored.
 
 ### Added
 
+- `grk ingest` reads local `.pdf`, `.html` and `.htm` files when the `pdf` and
+  `html` extras are installed. If you already have an extra installed, the next
+  ingest of a folder picks up files of that type which earlier runs ignored.
+  Without the extra, a folder ingest skips them and logs a warning.
 - The MCP server now also serves protocol revision 2026-07-28, the current one, over
   stdio and streamable HTTP. Clients that open with the `initialize` handshake
   (revisions 2024-11-05 to 2025-11-25) keep working
@@ -77,7 +81,7 @@ it scored.
 
 - The `pdf` extra now requires `pypdf>=7.2,<8`. Every earlier version has
   CVE-2026-150312 (GHSA-vxwm-8m4v-3m2w): a crafted PDF can use excessive
-  memory. groundkit has no PDF loader yet, so the rest applies only to PDFs
+  memory. Earlier releases have no PDF loader, so the rest applies only to PDFs
   ingested through your own loader: a citation into one ingested with an older
   pypdf no longer verifies, because the stored extractor version differs.
   Re-ingest the source to record the new one.
