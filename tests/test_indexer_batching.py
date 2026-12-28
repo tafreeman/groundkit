@@ -30,7 +30,7 @@ import pytest
 from groundkit import snapshots
 from groundkit.config import ChunkingConfig, EmbeddingConfig
 from groundkit.contracts import Chunk, Document, SourceClass
-from groundkit.errors import EmbeddingError, StorageError
+from groundkit.errors import EmbeddingError, IngestionError, StorageError
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
 from groundkit.index.metadata import SQLiteMetadataStore
 from groundkit.index.protocols import BatchMetadataStoreProtocol, BatchVectorStoreProtocol
@@ -585,5 +585,26 @@ def test_regression_benchmark_micro_batched_beats_per_document(tmp_path: Path) -
         assert adds_single == file_count
         assert gen_batch < gen_single // 10
         assert t_batch < t_single
+
+    asyncio.run(run())
+
+
+def test_one_unreadable_file_does_not_stop_later_waves(tmp_path: Path) -> None:
+    """A bad file in the first wave still leaves every other file indexed."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a_bad.txt").write_bytes(b"\xff\xfe\x00bad\x80\x81")
+    for i in range(7):
+        (docs / f"f{i}.txt").write_text(f"document number {i}", encoding="utf-8")
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs), max_batch_documents=2)
+            with pytest.raises(IngestionError, match=r"a_bad\.txt"):
+                await indexer.index_directory(str(docs))
+            assert len(await store.get_document_sources()) == 7
+        finally:
+            await store.close()
 
     asyncio.run(run())

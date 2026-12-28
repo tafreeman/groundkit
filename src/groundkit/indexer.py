@@ -498,6 +498,9 @@ class Indexer:
                 return await self._prepare_source(str(path))
 
         outcomes: list[_SourceOutcome] = []
+        # Raised only after every wave has run, so one unreadable file or failed
+        # batch never stops the files after it from being indexed.
+        first_error: BaseException | None = None
         # Process files in bounded waves of max_batch_documents, flushing each
         # wave before loading the next so peak memory stays bounded.
         for start in range(0, len(files), self._max_batch_documents):
@@ -511,7 +514,6 @@ class Indexer:
                 *(_prepare_one(path) for path in wave), return_exceptions=True
             )
 
-            first_error: BaseException | None = None
             prepared_docs: list[_PreparedDocument] = []
             wave_skipped = 0
             wave_pruned = 0
@@ -533,14 +535,16 @@ class Indexer:
             wave_vectors_written = 0
             if prepared_docs:
                 for batch in _partition_by_chunk_budget(prepared_docs, self._max_batch_chunks):
-                    written, deleted = await self._persist_batch(batch)
+                    try:
+                        written, deleted = await self._persist_batch(batch)
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error = exc
+                        continue
                     wave_indexed += len(batch)
                     wave_chunks += sum(len(item.chunks) for item in batch)
                     wave_vectors_written += written
                     wave_vectors_deleted += deleted
-
-            if first_error is not None:
-                raise first_error
 
             outcomes.append(
                 _SourceOutcome(
@@ -552,6 +556,9 @@ class Indexer:
                     vectors_deleted=wave_vectors_deleted,
                 )
             )
+
+        if first_error is not None:
+            raise first_error
 
         totals = _aggregate(outcomes)
 
