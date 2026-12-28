@@ -313,17 +313,25 @@ class DocumentReplacement:
 
 @runtime_checkable
 class BatchMetadataStoreProtocol(Protocol):
-    """Optional capability: a metadata store that replaces multiple documents in one transaction.
+    """Optional capability: batch replace or delete multiple documents in one transaction.
 
     Deliberately not a required member of :class:`MetadataStoreProtocol`
     (following :class:`DocumentRecordStoreProtocol`'s pattern) so custom
     stores and minimal test doubles remain valid without implementing batch
     writes; callers detect this protocol at runtime and fall back to
-    :meth:`MetadataStoreProtocol.replace_document`.
+    :meth:`MetadataStoreProtocol.replace_document` or
+    :meth:`MetadataStoreProtocol.delete_document`.
     """
 
     async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
         """Atomically replace every document and its chunks in ``replacements`` in one commit."""
+        ...
+
+    async def delete_documents(self, document_ids: list[str]) -> int:
+        """Delete every document in ``document_ids`` and its chunks in one commit.
+
+        Returns the total number of chunks deleted.
+        """
         ...
 
 
