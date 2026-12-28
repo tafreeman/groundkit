@@ -52,7 +52,7 @@ jobs:
           # main can move between CI finishing and this job starting.
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.11"
 
@@ -63,7 +63,7 @@ jobs:
       # bypasses CI entirely.
       - run: uv run mkdocs build --strict
 
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf  # v5.0.1
         with:
           path: site
 
