@@ -92,7 +92,10 @@ from groundkit.evals.scoring import (
     _JudgmentGold,
 )
 from groundkit.evals.scoring import _percentile as _percentile
-from groundkit.evals.synthesis_eval import run_synthesis_eval
+from groundkit.evals.synthesis_eval import (
+    DEFAULT_SYNTHESIS_MAX_CONCURRENT,
+    run_synthesis_eval,
+)
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.metadata import SQLiteMetadataStore
 from groundkit.index.protocols import BatchVectorStoreProtocol
@@ -196,6 +199,7 @@ async def run_eval(
     chat: ChatProtocol | None = None,
     judge: FaithfulnessJudge | None = None,
     synthesis_prompt_template: str = DEFAULT_SYNTHESIS_PROMPT,
+    synthesis_max_concurrent: int = DEFAULT_SYNTHESIS_MAX_CONCURRENT,
 ) -> EvalReport:
     """Run the retrieval eval over a corpus and judgment set, one stage per strategy.
 
@@ -298,6 +302,9 @@ async def run_eval(
             :class:`~groundkit.providers.synthesis.Synthesizer` and hashed
             into ``report.synthesis.synthesis_prompt_hash``. Ignored when
             ``chat`` is ``None``.
+        synthesis_max_concurrent: Maximum number of queries synthesized and
+            judged concurrently during the synthesis pass. Must be at least
+            ``1``; validated up front before corpus work starts.
 
     Returns:
         An :class:`EvalReport` whose ``stages[0]`` is always the ``bm25``
@@ -306,6 +313,7 @@ async def run_eval(
         when ``chat`` was supplied, ``None`` otherwise.
 
     Raises:
+        ValueError: ``synthesis_max_concurrent`` is less than ``1``.
         ConfigurationError: Exactly one of ``embedder`` / ``vector_store``
             was supplied, ``vector_store`` already holds vectors, or
             ``judge`` was supplied without ``chat``.
@@ -337,6 +345,7 @@ async def run_eval(
         rerank_candidates=rerank_candidates,
         chat=chat,
         judge=judge,
+        synthesis_max_concurrent=synthesis_max_concurrent,
     )
     settings = _plan_run(
         top_k=top_k,
@@ -380,6 +389,7 @@ async def run_eval(
                     input_stage=synthesis_input.stage,
                     judge=judge,
                     synthesis_prompt_template=synthesis_prompt_template,
+                    max_concurrent=synthesis_max_concurrent,
                 )
         finally:
             # Purge BEFORE closing: the document set lives in the store, and
@@ -509,6 +519,7 @@ async def _validate_run_inputs(
     rerank_candidates: int,
     chat: ChatProtocol | None,
     judge: FaithfulnessJudge | None,
+    synthesis_max_concurrent: int,
 ) -> None:
     """Reject an unusable argument combination before any corpus work starts.
 
@@ -526,13 +537,17 @@ async def _validate_run_inputs(
         rerank_candidates: Candidate depth fetched before reranking.
         chat: The run's chat provider, or ``None``.
         judge: The run's faithfulness judge, or ``None``.
+        synthesis_max_concurrent: Concurrency limit for the synthesis pass.
 
     Raises:
+        ValueError: ``synthesis_max_concurrent`` is less than ``1``.
         ConfigurationError: Exactly one of ``embedder`` / ``vector_store``
             was supplied, ``vector_store`` already holds vectors, or
             ``judge`` was supplied without ``chat``.
         EvalError: ``top_k`` or ``rerank_candidates`` is out of range.
     """
+    if synthesis_max_concurrent < 1:
+        raise ValueError(f"synthesis_max_concurrent must be >= 1, got {synthesis_max_concurrent}")
     if not MIN_EVAL_TOP_K <= top_k <= MAX_TOP_K:
         raise EvalError(
             f"top_k must be between {MIN_EVAL_TOP_K} and {MAX_TOP_K}, got {top_k}. The "
