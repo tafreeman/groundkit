@@ -5,18 +5,31 @@ the path-traversal test ARP never wrote."""
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import logging
 from pathlib import Path
 
 import pytest
 
 from groundkit.contracts import Document
-from groundkit.errors import IngestionError
-from groundkit.ingestion.loaders import DEFAULT_EXTENSIONS, FileLoader
-from groundkit.ingestion.protocols import LoaderProtocol
+from groundkit.errors import ConfigurationError, IngestionError
+from groundkit.extraction import html_extractor, pdf_extractor
+from groundkit.ingestion import (
+    DEFAULT_EXTENSIONS,
+    HTML_EXTENSIONS,
+    PDF_EXTENSIONS,
+    CompositeLoader,
+    FileLoader,
+    HtmlLoader,
+    LoaderProtocol,
+    PdfLoader,
+    default_local_loader,
+)
+from groundkit.ingestion.loaders import DEFAULT_MAX_BYTES
+from test_extraction import _minimal_pdf
 
 
-def _load(loader: FileLoader, source: str) -> list[Document]:
+def _load(loader: LoaderProtocol, source: str) -> list[Document]:
     return asyncio.run(loader.load(source))
 
 
@@ -180,3 +193,263 @@ class TestFileLoaderInvalidUtf8:
         with pytest.raises(IngestionError, match="not valid UTF-8") as exc_info:
             _load(loader, str(bad_file))
         assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
+
+
+class TestPdfLoader:
+    def test_load_pdf_extracts_text_and_sets_source_class(self, tmp_path: Path) -> None:
+        pdf_file = tmp_path / "guide.pdf"
+        pdf_file.write_bytes(_minimal_pdf("First page content", "Second page content"))
+
+        loader = PdfLoader(allowed_base_dir=tmp_path)
+        docs = _load(loader, str(pdf_file))
+
+        assert len(docs) == 1
+        assert docs[0].source == str(pdf_file.resolve())
+        assert docs[0].source_class == "extracted"
+        assert docs[0].extractor == f"pypdf/{importlib.metadata.version('pypdf')}"
+        assert "First page content" in docs[0].content
+        assert "Second page content" in docs[0].content
+        assert docs[0].metadata == {"file_name": "guide.pdf", "file_extension": ".pdf"}
+
+    def test_conforms_to_loader_protocol_and_exposes_properties(self, tmp_path: Path) -> None:
+        loader = PdfLoader(allowed_base_dir=tmp_path)
+        assert isinstance(loader, LoaderProtocol)
+        assert loader.supported_extensions == list(PDF_EXTENSIONS)
+        assert loader.allowed_base_dir == tmp_path.resolve()
+
+    def test_empty_extracted_pdf_returns_empty_list_with_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        pdf_file = tmp_path / "blank.pdf"
+        pdf_file.write_bytes(_minimal_pdf("   "))
+
+        loader = PdfLoader(allowed_base_dir=tmp_path)
+        with caplog.at_level(logging.WARNING):
+            docs = _load(loader, str(pdf_file))
+
+        assert docs == []
+        assert any("Empty or whitespace-only" in rec.message for rec in caplog.records)
+
+    def test_path_traversal_and_outside_base_rejected(self, tmp_path: Path) -> None:
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        outside = tmp_path / "secret.pdf"
+        outside.write_bytes(_minimal_pdf("secret"))
+
+        loader = PdfLoader(allowed_base_dir=sandbox)
+        with pytest.raises(IngestionError, match="escapes base"):
+            _load(loader, str(sandbox / ".." / "secret.pdf"))
+        with pytest.raises(IngestionError, match="escapes base"):
+            _load(loader, str(outside))
+
+    def test_oversized_pdf_rejected_without_truncation(self, tmp_path: Path) -> None:
+        pdf_file = tmp_path / "large.pdf"
+        data = _minimal_pdf("Some text")
+        pdf_file.write_bytes(data)
+
+        loader = PdfLoader(allowed_base_dir=tmp_path, max_bytes=len(data) - 1)
+        with pytest.raises(IngestionError, match="exceeds max size"):
+            _load(loader, str(pdf_file))
+
+        exact_loader = PdfLoader(allowed_base_dir=tmp_path, max_bytes=len(data))
+        assert len(_load(exact_loader, str(pdf_file))) == 1
+
+    def test_missing_directory_and_wrong_extension_errors(self, tmp_path: Path) -> None:
+        loader = PdfLoader(allowed_base_dir=tmp_path)
+
+        with pytest.raises(IngestionError, match="not found"):
+            _load(loader, str(tmp_path / "missing.pdf"))
+
+        subdir = tmp_path / "dir.pdf"
+        subdir.mkdir()
+        with pytest.raises(IngestionError, match="Not a file"):
+            _load(loader, str(subdir))
+
+        txt_file = tmp_path / "notes.txt"
+        txt_file.write_text("hello", encoding="utf-8")
+        with pytest.raises(IngestionError, match="Unsupported extension"):
+            _load(loader, str(txt_file))
+
+
+class TestHtmlLoader:
+    @pytest.mark.parametrize("suffix", [".html", ".htm"])
+    def test_load_html_strips_scripts_and_sets_source_class(
+        self, tmp_path: Path, suffix: str
+    ) -> None:
+        html_file = tmp_path / f"page{suffix}"
+        html_file.write_text(
+            "<html><head><style>.x{color:red}</style></head>"
+            "<body><script>alert(1)</script><h1>Guide</h1><p>Hello world</p></body></html>",
+            encoding="utf-8",
+        )
+
+        loader = HtmlLoader(allowed_base_dir=tmp_path)
+        docs = _load(loader, str(html_file))
+
+        assert len(docs) == 1
+        assert docs[0].source == str(html_file.resolve())
+        assert docs[0].source_class == "extracted"
+        assert docs[0].extractor == f"beautifulsoup4/{importlib.metadata.version('beautifulsoup4')}"
+        assert docs[0].content == "Guide Hello world"
+        assert docs[0].metadata == {"file_name": f"page{suffix}", "file_extension": suffix}
+
+    def test_conforms_to_loader_protocol_and_exposes_properties(self, tmp_path: Path) -> None:
+        loader = HtmlLoader(allowed_base_dir=tmp_path)
+        assert isinstance(loader, LoaderProtocol)
+        assert loader.supported_extensions == list(HTML_EXTENSIONS)
+        assert loader.allowed_base_dir == tmp_path.resolve()
+
+    def test_empty_extracted_html_returns_empty_list_with_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        html_file = tmp_path / "empty.html"
+        html_file.write_text("<html><body><script>onlyScript()</script></body></html>", "utf-8")
+
+        loader = HtmlLoader(allowed_base_dir=tmp_path)
+        with caplog.at_level(logging.WARNING):
+            docs = _load(loader, str(html_file))
+
+        assert docs == []
+        assert any("Empty or whitespace-only" in rec.message for rec in caplog.records)
+
+    def test_path_traversal_and_size_cap_enforced(self, tmp_path: Path) -> None:
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        outside = tmp_path / "outside.html"
+        outside.write_text("<p>outside</p>", encoding="utf-8")
+
+        loader = HtmlLoader(allowed_base_dir=sandbox)
+        with pytest.raises(IngestionError, match="escapes base"):
+            _load(loader, str(outside))
+
+        big_html = sandbox / "big.html"
+        raw = "<p>" + ("x" * 100) + "</p>"
+        big_html.write_text(raw, encoding="utf-8")
+        capped = HtmlLoader(allowed_base_dir=sandbox, max_bytes=20)
+        with pytest.raises(IngestionError, match="exceeds max size"):
+            _load(capped, str(big_html))
+
+
+class _CustomCsvLoader:
+    """Minimal custom LoaderProtocol implementation for composition tests."""
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        return [".CSV"]
+
+    async def load(self, source: str) -> list[Document]:
+        return [Document(source=source, content="col1,col2")]
+
+
+class TestCompositeLoader:
+    def test_dispatches_by_lowercase_suffix_and_exposes_sorted_union(self, tmp_path: Path) -> None:
+        md = tmp_path / "doc.md"
+        md.write_text("markdown body", encoding="utf-8")
+        pdf = tmp_path / "REPORT.PDF"
+        pdf.write_bytes(_minimal_pdf("pdf body"))
+        html = tmp_path / "INDEX.HTML"
+        html.write_text("<p>html body</p>", encoding="utf-8")
+
+        composite = CompositeLoader(
+            [
+                HtmlLoader(allowed_base_dir=tmp_path),
+                FileLoader(allowed_base_dir=tmp_path),
+                PdfLoader(allowed_base_dir=tmp_path),
+                _CustomCsvLoader(),
+            ]
+        )
+
+        assert isinstance(composite, LoaderProtocol)
+        assert composite.supported_extensions == [
+            ".csv",
+            ".htm",
+            ".html",
+            ".markdown",
+            ".md",
+            ".pdf",
+            ".txt",
+        ]
+
+        md_docs = _load(composite, str(md))
+        assert md_docs[0].source_class == "text"
+        assert md_docs[0].content == "markdown body"
+
+        pdf_docs = _load(composite, str(pdf))
+        assert pdf_docs[0].source_class == "extracted"
+        assert "pdf body" in pdf_docs[0].content
+
+        html_docs = _load(composite, str(html))
+        assert html_docs[0].source_class == "extracted"
+        assert html_docs[0].content == "html body"
+
+        csv_docs = _load(composite, str(tmp_path / "data.csv"))
+        assert csv_docs[0].content == "col1,col2"
+
+    def test_rejects_duplicate_extensions_at_construction(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="Duplicate extension"):
+            CompositeLoader(
+                [
+                    FileLoader(allowed_base_dir=tmp_path, extensions=(".md",)),
+                    FileLoader(allowed_base_dir=tmp_path, extensions=(".MD",)),
+                ]
+            )
+
+    def test_unsupported_extension_raises_ingestion_error(self, tmp_path: Path) -> None:
+        composite = CompositeLoader([FileLoader(allowed_base_dir=tmp_path)])
+        with pytest.raises(IngestionError, match="Unsupported extension"):
+            _load(composite, str(tmp_path / "archive.zip"))
+
+
+class TestDefaultLocalLoader:
+    def test_registers_all_available_loaders(self, tmp_path: Path) -> None:
+        loader = default_local_loader(allowed_base_dir=tmp_path, max_bytes=DEFAULT_MAX_BYTES)
+        assert isinstance(loader, CompositeLoader)
+        assert isinstance(loader, LoaderProtocol)
+        assert loader.supported_extensions == [
+            ".htm",
+            ".html",
+            ".markdown",
+            ".md",
+            ".pdf",
+            ".txt",
+        ]
+
+    def test_omits_pdf_and_html_when_extras_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _missing_pdf() -> object:
+            raise ConfigurationError("pip install groundkit[pdf]")
+
+        def _missing_html() -> object:
+            raise ConfigurationError("pip install groundkit[html]")
+
+        monkeypatch.setattr("groundkit.ingestion.loaders.pdf_extractor", _missing_pdf)
+        monkeypatch.setattr("groundkit.ingestion.loaders.html_extractor", _missing_html)
+
+        loader = default_local_loader(allowed_base_dir=tmp_path)
+        assert loader.supported_extensions == [".markdown", ".md", ".txt"]
+
+    def test_omits_only_missing_extra_and_keeps_installed_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _missing_pdf() -> object:
+            raise ConfigurationError("pip install groundkit[pdf]")
+
+        monkeypatch.setattr("groundkit.ingestion.loaders.pdf_extractor", _missing_pdf)
+
+        loader = default_local_loader(allowed_base_dir=tmp_path)
+        assert loader.supported_extensions == [".htm", ".html", ".markdown", ".md", ".txt"]
+
+    def test_propagates_non_configuration_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken() -> object:
+            raise RuntimeError("unexpected failure")
+
+        monkeypatch.setattr("groundkit.ingestion.loaders.pdf_extractor", _broken)
+        with pytest.raises(RuntimeError, match="unexpected failure"):
+            default_local_loader(allowed_base_dir=tmp_path)
+
+    def test_extractors_are_cached_singletons(self) -> None:
+        assert pdf_extractor() is pdf_extractor()
+        assert html_extractor() is html_extractor()

@@ -2018,3 +2018,191 @@ def test_validate_eval_flags_accepts_consistent_flags() -> None:
         ["eval", "--dense", "--embed-model", "m", "--synthesis", "--judge", "--chat-model", "c"]
     )
     _validate_eval_flags(args)
+
+
+# ── Local PDF & HTML ingest via CompositeLoader ────────────────────────────
+
+
+def test_ingest_single_pdf_html_and_htm_with_citation_verification(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import importlib.metadata
+
+    from groundkit.contracts import Citation
+    from groundkit.retrieval.citations import resolve_citation
+    from test_extraction import _minimal_pdf
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    pdf_file = docs / "report.pdf"
+    pdf_file.write_bytes(_minimal_pdf("Quarterly revenue grew significantly"))
+    html_file = docs / "guide.html"
+    html_file.write_text(
+        "<html><body><h1>Setup Guide</h1><p>Configure groundkit locally</p></body></html>",
+        encoding="utf-8",
+    )
+    htm_file = docs / "faq.htm"
+    htm_file.write_text(
+        "<html><body><p>Deterministic extraction preserves offsets</p></body></html>",
+        encoding="utf-8",
+    )
+
+    idx = str(tmp_path / "idx")
+    for target in (pdf_file, html_file, htm_file):
+        assert main(["ingest", str(target), "--index-dir", idx]) == 0
+        assert "1 indexed" in capsys.readouterr().out
+
+    expected_pdf_extractor = f"pypdf/{importlib.metadata.version('pypdf')}"
+    expected_html_extractor = f"beautifulsoup4/{importlib.metadata.version('beautifulsoup4')}"
+
+    for query, expected_name, expected_extractor in (
+        ("Quarterly revenue", "report.pdf", expected_pdf_extractor),
+        ("Configure groundkit", "guide.html", expected_html_extractor),
+        ("Deterministic extraction", "faq.htm", expected_html_extractor),
+    ):
+        assert main(["search", query, "--index-dir", idx, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["total_results"] >= 1
+        result = payload["results"][0]
+        citation_data = result["citation"]
+        assert citation_data["source"].endswith(expected_name)
+        assert citation_data["source_class"] == "extracted"
+        assert citation_data["extractor"] == expected_extractor
+
+        citation = Citation(**citation_data)
+        resolved = asyncio.run(resolve_citation(citation, allowed_base_dir=docs))
+        assert resolved == result["content"]
+
+
+def test_ingest_mixed_directory_indexes_all_formats_and_skips_on_reingest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from groundkit.contracts import Citation
+    from groundkit.retrieval.citations import resolve_citation
+    from test_extraction import _minimal_pdf
+
+    docs = tmp_path / "mixed"
+    docs.mkdir()
+    (docs / "readme.md").write_text("# Mixed Docs\n\nMarkdown content.", encoding="utf-8")
+    (docs / "notes.txt").write_text("Plain text notes about indexing.", encoding="utf-8")
+    (docs / "manual.pdf").write_bytes(_minimal_pdf("PDF manual section on retrieval"))
+    (docs / "reference.html").write_text(
+        "<html><body><h2>API Reference</h2><p>HTML reference details</p></body></html>",
+        encoding="utf-8",
+    )
+
+    idx = str(tmp_path / "idx")
+    assert main(["ingest", str(docs), "--index-dir", idx]) == 0
+    out = capsys.readouterr().out
+    assert "4 files seen" in out
+    assert "4 indexed" in out
+
+    # Re-ingest skips all four unchanged files via processing fingerprint.
+    assert main(["ingest", str(docs), "--index-dir", idx]) == 0
+    reingest_out = capsys.readouterr().out
+    assert "4 unchanged" in reingest_out
+    assert "0 indexed" in reingest_out
+
+    # Citations for both extracted formats verify against disk.
+    for query in ("PDF manual section", "HTML reference details"):
+        assert main(["search", query, "--index-dir", idx, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        result = payload["results"][0]
+        citation = Citation(**result["citation"])
+        assert citation.source_class == "extracted"
+        assert asyncio.run(resolve_citation(citation, allowed_base_dir=docs)) == result["content"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "extra_cmd", "patch_target"),
+    [
+        ("report.pdf", "pip install groundkit[pdf]", "pdf_extractor"),
+        ("guide.html", "pip install groundkit[html]", "html_extractor"),
+        ("legacy.htm", "pip install groundkit[html]", "html_extractor"),
+    ],
+)
+def test_ingest_single_pdf_or_html_without_extra_exits_nonzero_with_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    filename: str,
+    extra_cmd: str,
+    patch_target: str,
+) -> None:
+    target = tmp_path / filename
+    target.write_bytes(b"placeholder")
+    idx = tmp_path / "idx"
+
+    def _missing() -> object:
+        raise ConfigurationError(f"Extraction requires optional extra: `{extra_cmd}`")
+
+    monkeypatch.setattr(f"groundkit.ingestion.loaders.{patch_target}", _missing)
+    monkeypatch.setattr(f"groundkit.cli.{patch_target}", _missing)
+
+    assert main(["ingest", str(target), "--index-dir", str(idx)]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert extra_cmd in err
+    assert not idx.exists()
+
+
+def test_ingest_mixed_directory_without_extras_succeeds_for_text_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("Markdown content", encoding="utf-8")
+    (docs / "b.txt").write_text("Plain text content", encoding="utf-8")
+    (docs / "c.pdf").write_bytes(b"%PDF-1.4")
+    (docs / "d.html").write_text("<p>html</p>", encoding="utf-8")
+
+    def _missing_pdf() -> object:
+        raise ConfigurationError("pip install groundkit[pdf]")
+
+    def _missing_html() -> object:
+        raise ConfigurationError("pip install groundkit[html]")
+
+    monkeypatch.setattr("groundkit.ingestion.loaders.pdf_extractor", _missing_pdf)
+    monkeypatch.setattr("groundkit.ingestion.loaders.html_extractor", _missing_html)
+
+    idx = str(tmp_path / "idx")
+    with caplog.at_level(logging.WARNING, logger="groundkit.cli"):
+        assert main(["ingest", str(docs), "--index-dir", idx]) == 0
+
+    out = capsys.readouterr().out
+    assert "2 files seen" in out
+    assert "2 indexed" in out
+    messages = [rec.message for rec in caplog.records]
+    assert any("pip install groundkit[pdf]" in msg for msg in messages)
+    assert any("pip install groundkit[html]" in msg for msg in messages)
+
+
+def test_ingest_markdown_only_directory_without_extras_emits_no_warning(
+    corpus: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    def _missing_pdf() -> object:
+        raise ConfigurationError("pip install groundkit[pdf]")
+
+    def _missing_html() -> object:
+        raise ConfigurationError("pip install groundkit[html]")
+
+    monkeypatch.setattr("groundkit.ingestion.loaders.pdf_extractor", _missing_pdf)
+    monkeypatch.setattr("groundkit.ingestion.loaders.html_extractor", _missing_html)
+
+    idx = str(tmp_path / "idx")
+    with caplog.at_level(logging.WARNING, logger="groundkit.cli"):
+        assert main(["ingest", str(corpus), "--index-dir", idx]) == 0
+
+    assert "2 indexed" in capsys.readouterr().out
+    assert caplog.records == []

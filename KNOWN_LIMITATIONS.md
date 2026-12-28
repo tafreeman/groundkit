@@ -7,8 +7,9 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 
 ## Read this first
 
-- **`grk ingest` cannot read local `.pdf` or `.html` files.** It reads `.md`,
-  `.markdown` and `.txt` files and `http(s)` URLs.
+- **Local `.pdf` and `.html`/`.htm` ingest requires the optional `pdf` and `html`
+  extras**, and scanned image-only PDFs (OCR) are not supported. Base installs
+  read `.md`, `.markdown`, `.txt` files and `http(s)` URLs.
 - **`search` does not re-check its results against their sources.**
   `fetch_chunk` and `verify_citation` are the steps that check.
 - **Hybrid search cannot return "nothing found",** and dense search does not as
@@ -23,15 +24,15 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 
 ## Ingest and indexing
 
-- **`grk ingest` cannot read local PDF or HTML files.** `PdfExtractor` and
-  `HtmlExtractor` exist behind the `pdf` and `html` extras, and
-  `resolve_citation` uses them to re-extract text when it verifies a citation.
-  No `grk ingest` path turns a local PDF or HTML file into a document, so
-  only tests exercise re-extraction, not a live ingest. The multi-loader
-  dispatch it needs has no design yet
-  (`docs/specs/loaders-extracted-and-remote-sources.md` §9.6). URL ingest works
-  and stores a `snapshot`-class document, but the document does not record the
-  extractor identity.
+- **Local PDF and HTML ingest requires the optional `pdf` and `html` extras, and
+  scanned image-only PDFs are not OCR'd.** `grk ingest` dispatches local `.pdf`
+  files through `PdfLoader` (`PdfExtractor`, `pypdf`) and `.html`/`.htm` files
+  through `HtmlLoader` (`HtmlExtractor`, `beautifulsoup4`) via `CompositeLoader`,
+  storing them as `extracted`-class documents with their runtime extractor
+  identity so `resolve_citation` can re-extract and verify citations. Scanned
+  image-only PDFs without embedded text yield empty text and are skipped with a
+  warning (OCR is out of scope). URL ingest stores a `snapshot`-class document
+  and does not record an extractor identity.
 - **Turning on `--dense` does not backfill an existing collection.** The
   incremental skip check runs before chunking and embedding, and its key
   (ADR-0009) deliberately leaves out the embedding identity. A collection first
