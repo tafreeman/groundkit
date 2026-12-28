@@ -227,6 +227,11 @@ asserts the refusal, so a future change to it is visible rather than incidental.
 groundkit emits *is* canonicalised — an operator-supplied name is listed as typed and
 lowercased — since that costs nothing and is this process's own spelling to choose.
 
+*Update, 2026-12-28:* from version 2.4 the MCP SDK compares `Host` without regard to case
+and accepts only digits where a pattern ends in `:*`. MCP therefore serves `LOCALHOST` and
+`LocalHost:8765` while REST still refuses them, and both still refuse `localhost.`. The
+decision stands, because another spelling of a listed name widens nothing.
+
 **Residual, stated plainly: Starlette admits any `[::…]`-shaped `Host`.** Its reduction
 splits on the *first* colon, so `[::1]:8765` and a bare `[::1]` both reduce to `"["`, and
 `"["` is therefore what the allow-list must contain for an IPv6 loopback client to be

@@ -342,12 +342,12 @@ def test_fresh_plan_selected_index_passes_despite_a_wrong_metric_index_listed_fi
 
 
 def test_no_ann_operator_with_several_indexes_names_all_of_them(tmp_path: Path) -> None:
-    # An l2 index built first means the cosine query is not served by any
-    # index; the message must not attribute one index's metric silently.
+    # Neither index was built for cosine, so none of them serves the query; the
+    # message must not attribute one index's metric silently.
     async def run() -> None:
         store = await _seeded_store(tmp_path)
         _add_named_index(store, "aa", metric="l2")
-        _add_named_index(store, "zz")
+        _add_named_index(store, "zz", metric="dot")
         planned, _ = await _planned_vs_listed(store)
         assert planned == []
         await assert_search_uses_vector_index(store, _query())
@@ -356,7 +356,7 @@ def test_no_ann_operator_with_several_indexes_names_all_of_them(tmp_path: Path) 
         asyncio.run(run())
     message = str(excinfo.value)
     assert "'aa': metric 'l2'" in message
-    assert "'zz': metric 'cosine'" in message
+    assert "'zz': metric 'dot'" in message
 
 
 @pytest.mark.parametrize(

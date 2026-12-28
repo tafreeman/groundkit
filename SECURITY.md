@@ -90,18 +90,19 @@ corpus, while a wrong answer in the allow-list costs at most a refused client
   also matches other `Host` values beginning `[:`; `[2001:db8::1]` reduces to
   `"[2001"` and is refused. Rebinding cannot reach it, because a bracketed
   address literal is never a DNS answer.
-- **The MCP matcher's port wildcard admits a non-numeric port.** With
+- **The MCP matcher's port wildcard admits a non-numeric port on SDK 2.3.** With
   `localhost:*` on the list it tests `host.startswith("localhost:")`, so
   `Host: localhost:evil.com` and `Origin: http://localhost:evil` pass. A browser
   will not put a non-numeric port in a URL, and a non-browser client already on
-  loopback needs no such trick.
-- **Neither matcher normalises letter case or a trailing root dot.** Starlette
-  compares with `==` and the MCP SDK with `in`, so `LOCALHOST`, `LocalHost:8765`
-  and `localhost.` are refused (400 REST, 421 MCP). This fails closed: a
-  compatibility gap, never a widening. It is left open on purpose, because case
-  is not enumerable and covering only the trailing dot would read as
-  normalisation while being none. A normalising matcher was weighed and rejected
-  in ADR-0024, and a test pins the current behaviour.
+  loopback needs no such trick. SDK 2.4 and later accept only digits there.
+- **The two matchers treat letter case differently, and neither strips a trailing
+  root dot.** Starlette compares with `==`, so REST refuses `LOCALHOST`,
+  `LocalHost:8765` and `localhost.` with 400. The MCP SDK ignores case from 2.4
+  on, so MCP accepts the first two and refuses `localhost.` with 421, while SDK
+  2.3 refuses all three. Accepting another spelling of a listed name widens
+  nothing, and each refusal fails closed, so this is a compatibility gap. It is
+  left open on purpose: a normalising matcher was weighed and rejected in
+  ADR-0024, and a test pins the current behaviour.
 - **A hostname bind is resolved twice**, once for the allow-list and once by the
   ASGI server to bind. Only one direction matters: a name answering routable to
   the derivation and loopback to the bind leaves an unrestricted list on a
