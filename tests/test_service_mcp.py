@@ -437,12 +437,14 @@ def test_invalid_arguments_are_rejected_without_echoing_the_value(tmp_path: Path
         ctx = _context(index_dir, corpus)
         server = build_mcp_server(ctx)
         try:
-            result = await _call(server, "search", {"query": "turbine", "top_k": 99999})
+            # Ten digits, because the response carries a random hex request_id and a
+            # shorter number can turn up inside it by chance.
+            result = await _call(server, "search", {"query": "turbine", "top_k": 9999999999})
             assert result.is_error is True
             structured = _structured(result)
             assert structured["kind"] == "invalid_request"
             assert "top_k" in structured["detail"]
-            assert "99999" not in result.model_dump_json()
+            assert "9999999999" not in result.model_dump_json()
 
             missing = await _call(server, "search", {})
             assert missing.is_error is True

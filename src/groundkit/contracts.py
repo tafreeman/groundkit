@@ -120,6 +120,18 @@ def _isolated_json_safe_metadata(value: dict[str, Any]) -> dict[str, Any]:
         ) from exc
 
 
+def _validate_offset_order(start_offset: int, end_offset: int) -> None:
+    """Reject an inverted or empty character span.
+
+    Shared by :class:`Chunk`, :class:`Citation`, and :class:`RetrievalResult`
+    so the ordering invariant and error message cannot drift across models.
+    """
+    if end_offset <= start_offset:
+        raise ValueError(
+            f"end_offset ({end_offset}) must be greater than start_offset ({start_offset})"
+        )
+
+
 #: How a document's ``content`` relates to its source, and therefore how a
 #: citation into it is verified (ADR-0016).
 #:
@@ -233,11 +245,7 @@ class Chunk(BaseModel):
 
     @model_validator(mode="after")
     def _validate_offsets(self) -> Chunk:
-        if self.end_offset <= self.start_offset:
-            raise ValueError(
-                f"end_offset ({self.end_offset}) must be greater than "
-                f"start_offset ({self.start_offset})"
-            )
+        _validate_offset_order(self.start_offset, self.end_offset)
         span = self.end_offset - self.start_offset
         if span != len(self.content):
             raise ValueError(
@@ -312,11 +320,7 @@ class Citation(BaseModel):
         a citation is a *pointer*, carrying no content whose length the span
         could be checked against.
         """
-        if self.end_offset <= self.start_offset:
-            raise ValueError(
-                f"end_offset ({self.end_offset}) must be greater than "
-                f"start_offset ({self.start_offset})"
-            )
+        _validate_offset_order(self.start_offset, self.end_offset)
         return self
 
 
@@ -376,11 +380,7 @@ class RetrievalResult(BaseModel):
         here would reject that shipped, correct path. The arithmetic belongs
         where content and span are the same object, and that is ``Chunk``.
         """
-        if self.end_offset <= self.start_offset:
-            raise ValueError(
-                f"end_offset ({self.end_offset}) must be greater than "
-                f"start_offset ({self.start_offset})"
-            )
+        _validate_offset_order(self.start_offset, self.end_offset)
         return self
 
     @computed_field  # type: ignore[prop-decorator]
