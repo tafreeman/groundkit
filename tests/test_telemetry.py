@@ -171,6 +171,7 @@ class TestSpanAttributesAllowlistRoundTrip:
             embedding_dimensions=768,
             chat_provider="openai_compatible",
             chat_model="qwen2.5",
+            operation="chat",
         )
         assert result == {
             "groundkit.collection": "docs",
@@ -190,6 +191,11 @@ class TestSpanAttributesAllowlistRoundTrip:
             "groundkit.embedding.dimensions": 768,
             "groundkit.chat.provider": "openai_compatible",
             "groundkit.chat.model": "qwen2.5",
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": "openai",
+            "gen_ai.request.model": "qwen2.5",
+            "gen_ai.retrieval.top_k": 10,
+            "error.type": "index_inconsistent",
         }
 
     def test_round_trip_covers_every_declared_parameter(self) -> None:
@@ -217,8 +223,13 @@ class TestSpanAttributesAllowlistRoundTrip:
             "embedding_dimensions",
             "chat_provider",
             "chat_model",
+            "operation",
         }
         assert set(inspect.signature(span_attributes).parameters) == exercised
+
+    def test_a_provider_without_a_standard_name_keeps_its_own(self) -> None:
+        result = span_attributes(chat_provider="ollama")
+        assert result["gen_ai.provider.name"] == "ollama"
 
     def test_partial_arguments_include_only_those_provided(self) -> None:
         result = span_attributes(collection="docs", result_count=3)

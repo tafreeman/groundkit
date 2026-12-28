@@ -371,7 +371,11 @@ class Retriever:
                 # to handle the failure. The bare `raise` below re-raises the
                 # exact exception, unwrapped.
                 span.set_attributes(
-                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
+                    span_attributes(
+                        collection=self._collection,
+                        failure_kind=type(exc).__name__,
+                        operation="retrieval",
+                    )
                 )
                 raise
             span.set_attributes(
@@ -382,6 +386,7 @@ class Retriever:
                     top_k=k,
                     result_count=len(results),
                     duration_ms=latency_ms,
+                    operation="retrieval",
                 )
             )
             return response
