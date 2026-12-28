@@ -416,29 +416,33 @@ def test_the_ipv4_mapped_loopback_bind_agrees_across_the_two_matchers(
     assert _status_on_both_surfaces(ctx, derived, host_header) == (200, 200)
 
 
-@pytest.mark.parametrize("host_header", ["LOCALHOST", "LocalHost:8765", "localhost.", "127.0.0.1."])
-def test_case_and_trailing_dot_are_refused_and_that_is_a_recorded_residual(
-    ctx: ServiceContext, host_header: str
+@pytest.mark.parametrize(
+    ("host_header", "expected"),
+    [
+        ("LOCALHOST", (400, 200)),
+        ("LocalHost:8765", (400, 200)),
+        ("localhost.", (400, 421)),
+        ("127.0.0.1.", (400, 421)),
+    ],
+)
+def test_case_and_trailing_dot_handling_is_a_recorded_residual(
+    ctx: ServiceContext, host_header: str, expected: tuple[int, int]
 ) -> None:
-    """Neither matcher normalises ``Host``, and this pins that it stays so.
+    """Letter case is refused on REST and accepted on MCP; the root dot is refused on both.
 
-    ``Host`` is case-insensitive and the trailing-dot FQDN form is legal, but
-    Starlette compares with ``==`` and the MCP SDK with ``in``, neither
-    lowercasing nor stripping the root dot. ADR-0024 already declined to own
-    that parsing — its rejected "write our own matcher" alternative names
-    "trailing dots, and case" — and this fix does not reverse that call: the
-    trailing dot is one extra spelling per entry, but case is not enumerable,
-    and a list that handled one legal spelling and not the other would read as
-    normalisation while being none.
+    ``Host`` is case-insensitive and the trailing-dot FQDN form is legal.
+    Starlette compares with ``==``, so REST refuses both forms. The MCP SDK has
+    compared without regard to case since 2.4, and still refuses the root dot.
+    ADR-0024 declined to own that parsing (its rejected "write our own matcher"
+    alternative), so the two surfaces differ on case.
 
-    It fails **closed** — 400 and 421, never a widening — so it is a
-    compatibility gap, recorded as a residual in ADR-0024 and SECURITY.md and
-    pinned here. If this test ever has to change, the fix is a normalising
-    matcher, not more entries.
+    Accepting ``LOCALHOST`` widens nothing, because it is the same name as the
+    ``localhost`` already on the list, and every refusal fails **closed**. The
+    gap is one of compatibility, recorded in ADR-0024 and SECURITY.md.
     """
     derived = derive_host_allow_list(DEFAULT_SERVE_HOST)
 
-    assert _status_on_both_surfaces(ctx, derived, host_header) == (400, 421)
+    assert _status_on_both_surfaces(ctx, derived, host_header) == expected
 
 
 # -- The derivation itself -------------------------------------------------

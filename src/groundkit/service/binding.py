@@ -457,7 +457,7 @@ def _host_header_bases(host: str) -> tuple[str, ...]:
       refusing a request the REST matcher serves — which is the cross-surface
       inconsistency this function exists to remove.
     - A **name** is offered as typed *and* lowercased. DNS names are
-      case-insensitive and the matchers are not (see ADR-0024's residuals), so
+      case-insensitive and Starlette's matcher is not (see ADR-0024's residuals), so
       canonicalising what this process emits is free; enumerating what a client
       might send is not, and is not attempted.
     - A name containing anything outside :data:`_NAME_CHARACTERS` contributes
