@@ -15,7 +15,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from groundkit.contracts import Document
+from groundkit.contracts import Document, SourceClass
 from groundkit.errors import ConfigurationError, IngestionError
 from groundkit.extraction import ExtractorProtocol, html_extractor, pdf_extractor
 from groundkit.ingestion.protocols import LoaderProtocol
@@ -40,7 +40,98 @@ DEFAULT_MAX_BYTES: int = 10 * 1024 * 1024
 _DEFAULT_BASE_DIR: Path = Path(".")
 
 
-class FileLoader:
+class _LocalFileLoaderBase:
+    """Shared base for local filesystem loaders.
+
+    Centralizes containment-root configuration, extension normalization,
+    path-traversal and extension checks (:func:`ensure_within_base`),
+    synchronous file existence/type/size validation, and :class:`Document`
+    metadata scaffolding so text and extracted-format loaders cannot drift.
+    """
+
+    def __init__(
+        self,
+        *,
+        allowed_base_dir: Path | None = None,
+        extensions: tuple[str, ...],
+        max_bytes: int = DEFAULT_MAX_BYTES,
+    ) -> None:
+        self._base_dir = (allowed_base_dir or _DEFAULT_BASE_DIR).resolve()
+        self._extensions = tuple(ext.lower() for ext in extensions)
+        self._max_bytes = max_bytes
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        """Lowercase, dot-prefixed extensions this loader accepts."""
+        return list(self._extensions)
+
+    @property
+    def allowed_base_dir(self) -> Path:
+        """Resolved containment root every loaded path must fall under."""
+        return self._base_dir
+
+    def _resolve_and_check_extension(self, source: str) -> Path:
+        """Resolve ``source`` within ``allowed_base_dir`` and verify its suffix.
+
+        Raises:
+            IngestionError: If ``source`` escapes ``allowed_base_dir`` or has
+                an extension not accepted by this loader.
+        """
+        try:
+            path = ensure_within_base(source, self._base_dir)
+        except ValueError as exc:
+            raise IngestionError(str(exc)) from exc
+
+        if path.suffix.lower() not in self._extensions:
+            raise IngestionError(
+                f"Unsupported extension {path.suffix!r} for {source!r} "
+                f"(expected one of {self._extensions})"
+            )
+        return path
+
+    def _validate_file(self, path: Path) -> None:
+        """Validate existence, file type, and size cap synchronously.
+
+        Never truncates oversized files: partial reads or extraction would
+        corrupt character offsets for
+        :func:`~groundkit.retrieval.citations.resolve_citation`.
+
+        Raises:
+            IngestionError: If the file is larger than ``max_bytes``.
+            OSError: If the file is missing, is a directory, or unreadable.
+        """
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
+        if not path.is_file():
+            raise IsADirectoryError(f"Not a file: {path}")
+        size = path.stat().st_size
+        if size > self._max_bytes:
+            raise IngestionError(
+                f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
+            )
+
+    @staticmethod
+    def _build_document(
+        path: Path,
+        content: str,
+        *,
+        source_class: SourceClass = "text",
+        extractor: str | None = None,
+    ) -> Document:
+        """Construct a :class:`Document` with standard local-file metadata."""
+        return Document(
+            source=str(path),
+            content=content,
+            source_class=source_class,
+            extractor=extractor,
+            metadata={
+                "file_name": path.name,
+                "file_extension": path.suffix,
+            },
+        )
+
+
+class FileLoader(_LocalFileLoaderBase):
     """Load a single text-like file (markdown, plain text, ...) as a Document.
 
     Satisfies :class:`~groundkit.ingestion.protocols.LoaderProtocol`.
@@ -61,19 +152,11 @@ class FileLoader:
         extensions: tuple[str, ...] = DEFAULT_EXTENSIONS,
         max_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
-        self._base_dir = (allowed_base_dir or _DEFAULT_BASE_DIR).resolve()
-        self._extensions = tuple(ext.lower() for ext in extensions)
-        self._max_bytes = max_bytes
-
-    @property
-    def supported_extensions(self) -> list[str]:
-        """Lowercase, dot-prefixed extensions this loader accepts."""
-        return list(self._extensions)
-
-    @property
-    def allowed_base_dir(self) -> Path:
-        """Resolved containment root every loaded path must fall under."""
-        return self._base_dir
+        super().__init__(
+            allowed_base_dir=allowed_base_dir,
+            extensions=extensions,
+            max_bytes=max_bytes,
+        )
 
     async def load(self, source: str) -> list[Document]:
         """Load a single file and return it as zero or one Document.
@@ -95,16 +178,7 @@ class FileLoader:
                 a regular file, exceeds ``max_bytes``, or cannot be decoded
                 as UTF-8 text.
         """
-        try:
-            path = ensure_within_base(source, self._base_dir)
-        except ValueError as exc:
-            raise IngestionError(str(exc)) from exc
-
-        if path.suffix.lower() not in self._extensions:
-            raise IngestionError(
-                f"Unsupported extension {path.suffix!r} for {source!r} "
-                f"(expected one of {self._extensions})"
-            )
+        path = self._resolve_and_check_extension(source)
 
         try:
             content = await asyncio.to_thread(self._read_text, path)
@@ -119,16 +193,7 @@ class FileLoader:
             logger.warning("Empty or whitespace-only file: %s", source)
             return []
 
-        return [
-            Document(
-                source=str(path),
-                content=content,
-                metadata={
-                    "file_name": path.name,
-                    "file_extension": path.suffix,
-                },
-            )
-        ]
+        return [self._build_document(path, content)]
 
     def _read_text(self, path: Path) -> str:
         """Validate and read ``path`` synchronously (runs off the event loop).
@@ -138,19 +203,11 @@ class FileLoader:
             OSError: If the file is missing, is a directory, or unreadable.
             UnicodeDecodeError: If the file's bytes are not valid UTF-8.
         """
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
-        if not path.is_file():
-            raise IsADirectoryError(f"Not a file: {path}")
-        size = path.stat().st_size
-        if size > self._max_bytes:
-            raise IngestionError(
-                f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
-            )
+        self._validate_file(path)
         return path.read_text(encoding="utf-8")
 
 
-class _ExtractedFileLoader:
+class _ExtractedFileLoader(_LocalFileLoaderBase):
     """Shared base for local extracted-format loaders (PDF, HTML).
 
     Enforces path containment (:func:`ensure_within_base`) and the per-file
@@ -169,20 +226,12 @@ class _ExtractedFileLoader:
         extensions: tuple[str, ...],
         max_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
+        super().__init__(
+            allowed_base_dir=allowed_base_dir,
+            extensions=extensions,
+            max_bytes=max_bytes,
+        )
         self._extractor = extractor
-        self._base_dir = (allowed_base_dir or _DEFAULT_BASE_DIR).resolve()
-        self._extensions = tuple(ext.lower() for ext in extensions)
-        self._max_bytes = max_bytes
-
-    @property
-    def supported_extensions(self) -> list[str]:
-        """Lowercase, dot-prefixed extensions this loader accepts."""
-        return list(self._extensions)
-
-    @property
-    def allowed_base_dir(self) -> Path:
-        """Resolved containment root every loaded path must fall under."""
-        return self._base_dir
 
     async def load(self, source: str) -> list[Document]:
         """Load a single file through the configured extractor.
@@ -200,16 +249,7 @@ class _ExtractedFileLoader:
                 unsupported extension, does not exist, is not a regular file,
                 exceeds ``max_bytes``, or fails extraction.
         """
-        try:
-            path = ensure_within_base(source, self._base_dir)
-        except ValueError as exc:
-            raise IngestionError(str(exc)) from exc
-
-        if path.suffix.lower() not in self._extensions:
-            raise IngestionError(
-                f"Unsupported extension {path.suffix!r} for {source!r} "
-                f"(expected one of {self._extensions})"
-            )
+        path = self._resolve_and_check_extension(source)
 
         try:
             await asyncio.to_thread(self._validate_file, path)
@@ -224,33 +264,13 @@ class _ExtractedFileLoader:
             return []
 
         return [
-            Document(
-                source=str(path),
-                content=content,
+            self._build_document(
+                path,
+                content,
                 source_class="extracted",
                 extractor=self._extractor.identity,
-                metadata={
-                    "file_name": path.name,
-                    "file_extension": path.suffix,
-                },
             )
         ]
-
-    def _validate_file(self, path: Path) -> None:
-        """Validate existence, file type, and size cap synchronously.
-
-        Never truncates oversized files: partial extraction would corrupt
-        character offsets for :func:`~groundkit.retrieval.citations.resolve_citation`.
-        """
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
-        if not path.is_file():
-            raise IsADirectoryError(f"Not a file: {path}")
-        size = path.stat().st_size
-        if size > self._max_bytes:
-            raise IngestionError(
-                f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
-            )
 
 
 class PdfLoader(_ExtractedFileLoader):
