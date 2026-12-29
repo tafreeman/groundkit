@@ -130,6 +130,7 @@ from groundkit.service.binding import (
     DEFAULT_SERVE_PORT,
     ensure_bindable_host,
 )
+from groundkit.service.schemas import MetadataFilterValue, validate_metadata_filter
 from groundkit.telemetry import configure_logging, configure_tracing
 
 if TYPE_CHECKING:
@@ -249,6 +250,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "that tradeoff; see ADR-0007."
         ),
     )
+    search.add_argument(
+        "--filter",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "Require chunk metadata KEY to equal VALUE. Repeatable for AND "
+            "filtering; duplicate keys or malformed entries are rejected."
+        ),
+    )
     _add_embedding_args(search)
     search.set_defaults(func=_cmd_search)
 
@@ -288,6 +299,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Run the advisory faithfulness judge over the answer. Advisory only: the "
             "verdict is reported and gates nothing — the exit code does not depend on "
             "it (SPEC.md §6; uncalibrated against human labels)."
+        ),
+    )
+    answer.add_argument(
+        "--filter",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "Require chunk metadata KEY to equal VALUE. Repeatable for AND "
+            "filtering; duplicate keys or malformed entries are rejected."
         ),
     )
     answer.add_argument("--json", action="store_true", help="Emit the full report as JSON.")
@@ -1008,6 +1029,30 @@ async def _cmd_delete(args: argparse.Namespace) -> int:
     else:
         print(_format_delete_report(report, dense=vector_store is not None))
     return 0
+def _parse_metadata_filters(raw_filters: list[str] | None) -> dict[str, MetadataFilterValue] | None:
+    """Parse repeatable ``--filter KEY=VALUE`` CLI flags into an equality filter dict.
+
+    Fails closed with :class:`~groundkit.errors.ConfigurationError` on missing
+    ``=``, empty keys, duplicate keys, or any key/value bound violation shared
+    with :class:`~groundkit.service.schemas.SearchRequest`.
+    """
+    if not raw_filters:
+        return None
+    parsed: dict[str, MetadataFilterValue] = {}
+    for entry in raw_filters:
+        if "=" not in entry:
+            raise ConfigurationError(f"Invalid --filter {entry!r}: expected KEY=VALUE")
+        key, value = entry.split("=", 1)
+        if not key:
+            raise ConfigurationError(f"Invalid --filter {entry!r}: key must not be empty")
+        if key in parsed:
+            raise ConfigurationError(f"Duplicate --filter key {key!r}")
+        parsed[key] = value
+    try:
+        validate_metadata_filter(parsed)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return parsed
 
 
 async def _cmd_search(args: argparse.Namespace) -> int:
@@ -1016,11 +1061,17 @@ async def _cmd_search(args: argparse.Namespace) -> int:
             "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
             "--mode dense or --mode hybrid; bm25 mode never touches the dense path"
         )
+    metadata_filter = _parse_metadata_filters(args.filter)
 
     runtime, embedder = await _open_read_runtime(args)
     try:
         acquired = await runtime.acquire()
-        response = await acquired.retriever.search(args.query, top_k=args.top_k, mode=args.mode)
+        response = await acquired.retriever.search(
+            args.query,
+            top_k=args.top_k,
+            mode=args.mode,
+            metadata_filter=metadata_filter,
+        )
     finally:
         # aclose() closes the store the runtime owns; the embedder it was
         # handed is ours to close, and it never is.
@@ -1050,6 +1101,7 @@ async def _cmd_answer(args: argparse.Namespace) -> int:
             "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
             "--mode dense or --mode hybrid; bm25 mode never touches the dense path"
         )
+    metadata_filter = _parse_metadata_filters(args.filter)
 
     runtime, embedder = await _open_read_runtime(args)
     chat: ChatProtocol | None = None
@@ -1065,7 +1117,12 @@ async def _cmd_answer(args: argparse.Namespace) -> int:
             rewriter=QueryRewriter(chat) if args.rewrite else None,
             judge=FaithfulnessJudge(chat) if args.judge else None,
         )
-        report = await pipeline.answer(args.query, top_k=args.top_k, mode=args.mode)
+        report = await pipeline.answer(
+            args.query,
+            top_k=args.top_k,
+            mode=args.mode,
+            metadata_filter=metadata_filter,
+        )
     finally:
         await runtime.aclose()
         await _maybe_aclose(embedder)
