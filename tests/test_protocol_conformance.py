@@ -68,6 +68,7 @@ from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
 from groundkit.retrieval.protocols import RerankerProtocol
 from groundkit.retrieval.rerank import CrossEncoderReranker
 from groundkit.retrieval.search import Retriever
+from metadata_store_doubles import DelegatingMetadataStore
 
 # ── The signature-parity helper ────────────────────────────────────────────
 
@@ -704,6 +705,9 @@ class TestBatchStoreProtocolConformance:
 
     def test_sqlite_metadata_store_matches_batch_metadata_store_protocol(self) -> None:
         assert_signature_parity(BatchMetadataStoreProtocol, SQLiteMetadataStore)
+
+    def test_delegating_metadata_store_matches_batch_metadata_store_protocol(self) -> None:
+        assert_signature_parity(BatchMetadataStoreProtocol, DelegatingMetadataStore)
 
     def test_in_memory_vector_store_matches_batch_vector_store_protocol(self) -> None:
         assert_signature_parity(BatchVectorStoreProtocol, InMemoryVectorStore)

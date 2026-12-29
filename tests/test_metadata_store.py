@@ -1887,3 +1887,131 @@ def test_delete_documents_chunks_above_sqlite_in_chunk_size_in_one_transaction(
             await store.close()
 
     asyncio.run(run())
+
+
+def test_get_document_ids_empty_input_returns_empty_without_run(tmp_path: Path) -> None:
+    """get_document_ids([]) returns {} without calling _run or executing SQL."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            statements: list[str] = []
+            store._conn.set_trace_callback(statements.append)
+            try:
+                result = await store.get_document_ids([])
+            finally:
+                store._conn.set_trace_callback(None)
+                store._run = orig_run  # type: ignore[method-assign]
+
+            assert result == {}
+            assert run_calls == 0
+            assert statements == []
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_get_document_ids_resolves_stored_omits_unseen_and_deduplicates(tmp_path: Path) -> None:
+    """get_document_ids returns {source: document_id}, omits unseen, and deduplicates inputs."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            await store.upsert_document(source="a.md", document_id="doc-a", content_hash="ha")
+            await store.upsert_document(source="b.md", document_id="doc-b", content_hash="hb")
+
+            found = await store.get_document_ids(
+                ["a.md", "missing.md", "a.md", "b.md", "also-missing.md"]
+            )
+            assert found == {"a.md": "doc-a", "b.md": "doc-b"}
+
+            # Also accepts a single-pass generator.
+            gen_found = await store.get_document_ids(s for s in ("b.md", "unseen.md", "b.md"))
+            assert gen_found == {"b.md": "doc-b"}
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_get_document_ids_chunks_above_sqlite_in_chunk_size_in_one_run(tmp_path: Path) -> None:
+    """get_document_ids chunks > _SQLITE_IN_CHUNK_SIZE sources inside one _run call."""
+    total_docs = _SQLITE_IN_CHUNK_SIZE + 75
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            replacements = [
+                DocumentReplacement(
+                    source=f"/doc_{i:04d}.md",
+                    document_id=f"doc-{i:04d}",
+                    content_hash=f"hash-{i:04d}",
+                    chunks=[],
+                )
+                for i in range(total_docs)
+            ]
+            await store.replace_documents(replacements)
+
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            statements: list[str] = []
+            store._conn.set_trace_callback(statements.append)
+            try:
+                requested = [f"/doc_{i:04d}.md" for i in range(total_docs)]
+                requested.extend(["/doc_0000.md", "/doc_0001.md", "/unseen.md"])
+                resolved = await store.get_document_ids(requested)
+            finally:
+                store._conn.set_trace_callback(None)
+                store._run = orig_run  # type: ignore[method-assign]
+
+            assert run_calls == 1
+            assert len(resolved) == total_docs
+            assert "/unseen.md" not in resolved
+            assert resolved["/doc_0000.md"] == "doc-0000"
+            assert resolved[f"/doc_{total_docs - 1:04d}.md"] == f"doc-{total_docs - 1:04d}"
+
+            reads = [s for s in statements if "where source in (" in s.lower()]
+            assert len(reads) == 2
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_get_document_ids_works_on_legacy_pre_v3_schema(tmp_path: Path) -> None:
+    """get_document_ids works on pre-v3 schemas without requiring source_class/extractor."""
+    _write_legacy_schema(tmp_path, "legacy")
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "legacy")
+        try:
+            store._conn.execute(
+                "INSERT INTO documents (document_id, source, content_hash, ingested_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("legacy-doc", "/legacy.md", "h-legacy", "2026-01-01T00:00:00Z"),
+            )
+            store._conn.commit()
+            assert await store.get_document_ids(["/legacy.md", "/missing.md"]) == {
+                "/legacy.md": "legacy-doc"
+            }
+        finally:
+            await store.close()
+
+    asyncio.run(run())
