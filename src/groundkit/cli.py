@@ -86,7 +86,13 @@ from groundkit.evals.schema import EvalReport, SynthesisReport
 from groundkit.extraction import html_extractor, pdf_extractor
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
 from groundkit.index.metadata import SQLiteMetadataStore, collection_store_exists
-from groundkit.indexer import Indexer, IndexReport
+from groundkit.indexer import (
+    CollectionDeleteReport,
+    DeleteReport,
+    Indexer,
+    IndexReport,
+    delete_collection,
+)
 from groundkit.ingestion.loaders import (
     HTML_EXTENSIONS,
     PDF_EXTENSIONS,
@@ -415,6 +421,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_serve_args(serve_mcp)
     serve_mcp.set_defaults(func=_cmd_serve_mcp)
+
+    delete = sub.add_parser(
+        "delete",
+        help=(
+            "Delete one indexed document (by file path, URL, or --document-id) "
+            "or drop an entire collection."
+        ),
+    )
+    delete.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="Indexed file path or http(s) URL to delete.",
+    )
+    delete.add_argument(
+        "--document-id",
+        default=None,
+        help="Delete the indexed document with this document ID.",
+    )
+    delete.add_argument("--index-dir", default=".groundkit", help="Index directory.")
+    delete.add_argument("--collection", default="default", help="Collection name.")
+    delete.add_argument(
+        "--drop-collection",
+        action="store_true",
+        help=(
+            "Remove the entire collection and all on-disk artifacts "
+            "(.sqlite3, WAL/SHM sidecars, .lance, and .snapshots/). Requires --yes."
+        ),
+    )
+    delete.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm destructive --drop-collection teardown.",
+    )
+    delete.add_argument("--json", action="store_true", help="Emit the delete report as JSON.")
+    delete.set_defaults(func=_cmd_delete)
 
     return parser
 
@@ -885,6 +927,86 @@ async def _cmd_ingest_url(args: argparse.Namespace, source: str) -> int:
         await _maybe_aclose(embedder)
 
     print(_format_ingest_report(report, dense=args.dense))
+    return 0
+
+
+def _format_delete_report(report: DeleteReport, *, dense: bool) -> str:
+    """Render one ``grk delete`` document deletion report line."""
+    parts = [
+        f"{report.documents_deleted} document",
+        f"{report.chunks_deleted} chunks",
+    ]
+    if dense or report.vectors_deleted:
+        parts.append(f"{report.vectors_deleted} vectors")
+    if report.snapshots_deleted:
+        parts.append(f"{report.snapshots_deleted} snapshot")
+    return "deleted: " + ", ".join(parts)
+
+
+def _format_collection_delete_report(report: CollectionDeleteReport) -> str:
+    """Render one ``grk delete --drop-collection`` summary line."""
+    artifacts = ", ".join(report.removed_artifacts)
+    return f"deleted collection {report.collection!r}: removed {artifacts}"
+
+
+async def _cmd_delete(args: argparse.Namespace) -> int:
+    index_dir = Path(args.index_dir)
+
+    if args.drop_collection:
+        if args.source is not None or args.document_id is not None:
+            raise ConfigurationError(
+                "--drop-collection cannot be combined with a source path/URL or --document-id"
+            )
+        if not args.yes:
+            raise ConfigurationError(
+                "--drop-collection permanently removes the collection and all its on-disk "
+                "artifacts; re-run with --yes to confirm"
+            )
+        collection_report = await asyncio.to_thread(delete_collection, index_dir, args.collection)
+        if args.json:
+            print(collection_report.model_dump_json())
+        else:
+            print(_format_collection_delete_report(collection_report))
+        return 0
+
+    if args.yes:
+        raise ConfigurationError("--yes is only valid with --drop-collection")
+    if args.source is not None and args.document_id is not None:
+        raise ConfigurationError("specify either a source path/URL or --document-id, not both")
+    if args.source is None and args.document_id is None:
+        raise ConfigurationError(
+            "specify a source path/URL, --document-id, or --drop-collection --yes"
+        )
+
+    if not collection_store_exists(index_dir, args.collection):
+        raise ConfigurationError(
+            f"collection {args.collection!r} does not exist in {args.index_dir}."
+        )
+
+    store = await SQLiteMetadataStore.open(index_dir, args.collection)
+    try:
+        lance_path = dense_store_path(index_dir, args.collection)
+        vector_store: VectorStoreProtocol | None = None
+        if await store.get_manifest() is not None or lance_path.exists():
+            vector_store = await LanceDBVectorStore.open(lance_path)
+        snapshot_dir = snapshots.snapshot_dir_for(index_dir, args.collection)
+        indexer = Indexer.for_deletion(
+            store,
+            vector_store=vector_store,
+            collection=args.collection,
+            snapshot_dir=snapshot_dir,
+        )
+        if args.document_id is not None:
+            report = await indexer.delete_document(args.document_id)
+        else:
+            report = await indexer.delete_source(args.source)
+    finally:
+        await store.close()
+
+    if args.json:
+        print(report.model_dump_json())
+    else:
+        print(_format_delete_report(report, dense=vector_store is not None))
     return 0
 
 
