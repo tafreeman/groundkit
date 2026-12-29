@@ -8,6 +8,7 @@ and ``metadata_filter`` must actually filter.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -313,15 +314,20 @@ class DocumentReplacement:
 
 @runtime_checkable
 class BatchMetadataStoreProtocol(Protocol):
-    """Optional capability: batch replace or delete multiple documents in one transaction.
+    """Optional capability: batch document ID reads and batch replace/delete writes.
 
     Deliberately not a required member of :class:`MetadataStoreProtocol`
     (following :class:`DocumentRecordStoreProtocol`'s pattern) so custom
     stores and minimal test doubles remain valid without implementing batch
-    writes; callers detect this protocol at runtime and fall back to
-    :meth:`MetadataStoreProtocol.replace_document` or
+    operations; callers detect this protocol at runtime and fall back to
+    :meth:`MetadataStoreProtocol.get_document_id`,
+    :meth:`MetadataStoreProtocol.replace_document`, or
     :meth:`MetadataStoreProtocol.delete_document`.
     """
+
+    async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
+        """Return ``{source: document_id}`` for stored sources, omitting unseen sources."""
+        ...
 
     async def replace_documents(self, replacements: list[DocumentReplacement]) -> None:
         """Atomically replace every document and its chunks in ``replacements`` in one commit."""

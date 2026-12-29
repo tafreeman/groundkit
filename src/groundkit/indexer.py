@@ -827,10 +827,17 @@ class Indexer:
 
         old_ids: list[str | None] = [None] * len(items)
         if dense or self._snapshot_dir is not None:
+            stored_ids: dict[str, str] | None = (
+                await self._store.get_document_ids(item.doc.source for item in items)
+                if isinstance(self._store, BatchMetadataStoreProtocol)
+                else None
+            )
             seen_source_doc_id: dict[str, str] = {}
             for i, item in enumerate(items):
                 if item.doc.source in seen_source_doc_id:
                     old_ids[i] = seen_source_doc_id[item.doc.source]
+                elif stored_ids is not None:
+                    old_ids[i] = stored_ids.get(item.doc.source)
                 else:
                     old_ids[i] = await self._store.get_document_id(item.doc.source)
                 seen_source_doc_id[item.doc.source] = item.doc.document_id
