@@ -153,6 +153,58 @@ class _StagePlan(NamedTuple):
     reranks: bool = False
 
 
+#: Default concurrency limit for per-judgment stage scoring.
+DEFAULT_SCORING_MAX_CONCURRENT: int = 8
+
+
+class _CachingEmbedder:
+    """Run-scoped caching wrapper implementing :class:`EmbeddingProtocol`.
+
+    Pre-embedded query vectors are served from an in-memory dictionary across
+    the ``dense``, ``fusion``, and ``rerank`` stages of a single :func:`run_eval`
+    invocation so ``Retriever._dense_candidates`` does not re-embed the same
+    query once per stage. Identity properties delegate to the wrapped embedder,
+    and any request containing an uncached text falls back to
+    ``inner.embed(texts)`` — preserving fail-closed propagation of
+    ``EmbeddingError`` and ``ProviderNotConfiguredError``.
+    """
+
+    def __init__(
+        self,
+        inner: EmbeddingProtocol,
+        cache: dict[str, list[float]] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._cache: dict[str, list[float]] = (
+            {text: list(vector) for text, vector in cache.items()} if cache is not None else {}
+        )
+
+    @property
+    def provider(self) -> str:
+        """Delegate provider identity to the wrapped embedder."""
+        return self._inner.provider
+
+    @property
+    def model_name(self) -> str:
+        """Delegate model identity to the wrapped embedder."""
+        return self._inner.model_name
+
+    @property
+    def dimensions(self) -> int:
+        """Delegate vector width to the wrapped embedder."""
+        return self._inner.dimensions
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        """Return cached vectors when every text is cached, else delegate to ``inner``."""
+        if texts and all(text in self._cache for text in texts):
+            return [list(self._cache[text]) for text in texts]
+        vectors = await self._inner.embed(texts)
+        if len(vectors) == len(texts):
+            for text, vector in zip(texts, vectors, strict=True):
+                self._cache[text] = list(vector)
+        return vectors
+
+
 #: Floor on ``run_eval``'s ``top_k``, enforced here rather than only at the
 #: CLI boundary. Every stage publishes ``recall@10`` and ``nDCG@10``
 #: (``MetricSet``'s fields are fixed at 1/5/10), and both are sliced from
@@ -200,6 +252,7 @@ async def run_eval(
     judge: FaithfulnessJudge | None = None,
     synthesis_prompt_template: str = DEFAULT_SYNTHESIS_PROMPT,
     synthesis_max_concurrent: int = DEFAULT_SYNTHESIS_MAX_CONCURRENT,
+    scoring_max_concurrent: int = DEFAULT_SCORING_MAX_CONCURRENT,
 ) -> EvalReport:
     """Run the retrieval eval over a corpus and judgment set, one stage per strategy.
 
@@ -305,6 +358,18 @@ async def run_eval(
         synthesis_max_concurrent: Maximum number of queries synthesized and
             judged concurrently during the synthesis pass. Must be at least
             ``1``; validated up front before corpus work starts.
+        scoring_max_concurrent: Maximum number of judgments scored
+            concurrently within each retrieval stage. Must be at least ``1``;
+            pass ``1`` to force strict serial execution (e.g. for rate-limited
+            providers or FIFO test doubles). Validated up front before corpus
+            work starts.
+
+    Note on ``latency_ms`` with dense retrieval:
+        When a dense pair is configured, unique judgment queries are
+        pre-embedded in a single batch before stage scoring and served from a
+        run-scoped cache across ``dense``, ``fusion``, and ``rerank`` stages.
+        Per-stage ``latency_ms`` therefore excludes remote query-embedding
+        round-trip time and measures retrieval and reranking work directly.
 
     Returns:
         An :class:`EvalReport` whose ``stages[0]`` is always the ``bm25``
@@ -313,7 +378,8 @@ async def run_eval(
         when ``chat`` was supplied, ``None`` otherwise.
 
     Raises:
-        ValueError: ``synthesis_max_concurrent`` is less than ``1``.
+        ValueError: ``synthesis_max_concurrent`` or ``scoring_max_concurrent``
+            is less than ``1``.
         ConfigurationError: Exactly one of ``embedder`` / ``vector_store``
             was supplied, ``vector_store`` already holds vectors, or
             ``judge`` was supplied without ``chat``.
@@ -346,6 +412,7 @@ async def run_eval(
         chat=chat,
         judge=judge,
         synthesis_max_concurrent=synthesis_max_concurrent,
+        scoring_max_concurrent=scoring_max_concurrent,
     )
     settings = _plan_run(
         top_k=top_k,
@@ -364,8 +431,16 @@ async def run_eval(
             indexed = await _index_corpus(
                 store, corpus_dir=corpus_dir, prepared=prepared, settings=settings
             )
+            if indexed.query_embedder is not None:
+                unique_queries = list(dict.fromkeys(j.query for j in prepared.judgments))
+                if unique_queries:
+                    await indexed.query_embedder.embed(unique_queries)
             scored = await _score_stages(
-                prepared.judgments, indexed, settings, capture_synthesis_inputs=chat is not None
+                prepared.judgments,
+                indexed,
+                settings,
+                capture_synthesis_inputs=chat is not None,
+                max_concurrent=scoring_max_concurrent,
             )
 
             synthesis_report: SynthesisReport | None = None
@@ -485,6 +560,8 @@ class _IndexedCorpus(NamedTuple):
             path, for labeling retrieved hits.
         gold_by_query: ``query_id`` -> that judgment's ground truth,
             resolved once and shared by every stage.
+        query_embedder: Run-scoped caching embedder passed to ``retriever``
+            when a dense pair is configured, or ``None`` for BM25-only runs.
     """
 
     retriever: Retriever
@@ -492,6 +569,7 @@ class _IndexedCorpus(NamedTuple):
     chunk_count: int
     document_id_to_relpath: dict[str, str]
     gold_by_query: dict[str, _JudgmentGold]
+    query_embedder: _CachingEmbedder | None = None
 
 
 class _ScoredStages(NamedTuple):
@@ -520,6 +598,7 @@ async def _validate_run_inputs(
     chat: ChatProtocol | None,
     judge: FaithfulnessJudge | None,
     synthesis_max_concurrent: int,
+    scoring_max_concurrent: int,
 ) -> None:
     """Reject an unusable argument combination before any corpus work starts.
 
@@ -538,9 +617,11 @@ async def _validate_run_inputs(
         chat: The run's chat provider, or ``None``.
         judge: The run's faithfulness judge, or ``None``.
         synthesis_max_concurrent: Concurrency limit for the synthesis pass.
+        scoring_max_concurrent: Concurrency limit for per-stage scoring.
 
     Raises:
-        ValueError: ``synthesis_max_concurrent`` is less than ``1``.
+        ValueError: ``synthesis_max_concurrent`` or ``scoring_max_concurrent``
+            is less than ``1``.
         ConfigurationError: Exactly one of ``embedder`` / ``vector_store``
             was supplied, ``vector_store`` already holds vectors, or
             ``judge`` was supplied without ``chat``.
@@ -548,6 +629,8 @@ async def _validate_run_inputs(
     """
     if synthesis_max_concurrent < 1:
         raise ValueError(f"synthesis_max_concurrent must be >= 1, got {synthesis_max_concurrent}")
+    if scoring_max_concurrent < 1:
+        raise ValueError(f"scoring_max_concurrent must be >= 1, got {scoring_max_concurrent}")
     if not MIN_EVAL_TOP_K <= top_k <= MAX_TOP_K:
         raise EvalError(
             f"top_k must be between {MIN_EVAL_TOP_K} and {MAX_TOP_K}, got {top_k}. The "
@@ -743,11 +826,19 @@ async def _index_corpus(
     # open() and never refreshes it (ADR-0002). One retriever serves every
     # stage — nothing writes between stages, so the snapshot stays valid,
     # and sharing it keeps the stages comparing retrieval strategy rather
-    # than index state.
+    # than index state. When a dense pair is configured, wrap the embedder
+    # in a run-scoped cache for Retriever so pre-embedded query vectors are
+    # reused across dense, fusion, and rerank stages while Indexer and
+    # identity_of(settings.embedder) stay bound to the original embedder.
+    query_embedder = (
+        _CachingEmbedder(settings.embedder)
+        if settings.embedder is not None and settings.vector_store is not None
+        else None
+    )
     retriever = await Retriever.open(
         store,
         settings.retrieval_config,
-        embedder=settings.embedder,
+        embedder=query_embedder if query_embedder is not None else settings.embedder,
         vector_store=settings.vector_store,
     )
 
@@ -790,6 +881,7 @@ async def _index_corpus(
         chunk_count=len(all_chunks),
         document_id_to_relpath=document_id_to_relpath,
         gold_by_query=gold_by_query,
+        query_embedder=query_embedder,
     )
 
 
@@ -799,6 +891,7 @@ async def _score_stages(
     settings: _RunSettings,
     *,
     capture_synthesis_inputs: bool,
+    max_concurrent: int = DEFAULT_SCORING_MAX_CONCURRENT,
 ) -> _ScoredStages:
     """Replay the judgment set through every planned stage, in plan order.
 
@@ -808,6 +901,12 @@ async def _score_stages(
     (:func:`~groundkit.evals.delta.derive_stage_deltas`) measure that alone.
     Nothing is filtered here: a stage that loses to the baseline is reported
     with the numbers it earned (SPEC.md §6).
+
+    Judgments within each stage execute concurrently under an
+    ``asyncio.Semaphore(max_concurrent)`` bound and settle via
+    ``asyncio.gather(..., return_exceptions=True)`` so ``query_results``,
+    ``synthesis_inputs``, and first-failure exception propagation stay
+    deterministic in judgment order without detaching in-flight siblings.
 
     Args:
         judgments: The judgment set, in file order.
@@ -820,35 +919,62 @@ async def _score_stages(
             stage's own scoring pass rather than re-retrieved afterwards —
             re-fetching would run every query through the retriever, and on
             a dense or hybrid stage through the embedding provider, twice.
+        max_concurrent: Maximum number of judgments scored concurrently
+            within each stage. Must be at least ``1``.
 
     Returns:
         The run's :class:`_ScoredStages`.
 
     Raises:
+        ValueError: ``max_concurrent`` is less than ``1``.
         EvalError: A retrieved hit's document has no corpus-relative path,
             or a stage has no answerable judgment to aggregate over.
         RerankerNotConfiguredError: The reranker cannot load its model.
         RetrievalError: A search or a rerank call failed.
     """
+    if max_concurrent < 1:
+        raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
+
     stages: list[StageResult] = []
     synthesis_inputs: list[tuple[str, list[RetrievalResult]]] = []
+    semaphore = asyncio.Semaphore(max_concurrent)
+
     for plan in settings.planned:
         is_synthesis_input = capture_synthesis_inputs and plan is settings.planned[-1]
+
+        async def _score_one(
+            judgment: Judgment,
+            *,
+            stage_plan: _StagePlan = plan,
+        ) -> tuple[QueryResult, list[RetrievalResult]]:
+            async with semaphore:
+                return await _evaluate_judgment(
+                    judgment,
+                    indexed.gold_by_query[judgment.query_id],
+                    retriever=indexed.retriever,
+                    top_k=settings.top_k,
+                    mode=stage_plan.mode,
+                    document_id_to_relpath=indexed.document_id_to_relpath,
+                    reranker=settings.reranker if stage_plan.reranks else None,
+                    rerank_candidates=settings.rerank_candidates,
+                )
+
+        # return_exceptions=True lets in-flight sibling tasks settle cleanly
+        # before raising the first failure in judgment order.
+        settled = await asyncio.gather(
+            *(_score_one(judgment) for judgment in judgments),
+            return_exceptions=True,
+        )
+
         query_results: list[QueryResult] = []
-        for judgment in judgments:
-            query_result, raw_results = await _evaluate_judgment(
-                judgment,
-                indexed.gold_by_query[judgment.query_id],
-                retriever=indexed.retriever,
-                top_k=settings.top_k,
-                mode=plan.mode,
-                document_id_to_relpath=indexed.document_id_to_relpath,
-                reranker=settings.reranker if plan.reranks else None,
-                rerank_candidates=settings.rerank_candidates,
-            )
+        for judgment, outcome in zip(judgments, settled, strict=True):
+            if isinstance(outcome, BaseException):
+                raise outcome
+            query_result, raw_results = outcome
             query_results.append(query_result)
             if is_synthesis_input:
                 synthesis_inputs.append((judgment.query, raw_results))
+
         stages.append(
             _build_stage_result(
                 query_results,
