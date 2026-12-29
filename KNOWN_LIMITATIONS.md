@@ -184,14 +184,12 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 - **A document record is read once per search.** A document deleted between two
   hits on it inside one `search` call still resolves from the earlier read.
   Fail-closed behaviour across searches is unaffected.
-- **Metadata filtering is equality-only, and nothing exposes it.** A filter
-  matches when every key/value pair is present and equal: no ranges, negation or
-  nesting. `metadata_filter` exists at the vector-store seam and both stores
-  implement it, but no CLI flag or `SearchRequest` field passes one, by design.
-  BM25 has no filter, so a surface-level filter would apply in `dense` mode only
-  and leak excluded chunks back through the lexical half of `hybrid`. Collections
-  are the partitioning mechanism. Wiring a filter would need its own ADR for key
-  count, length and charset bounds.
+- **Metadata filtering is equality-only.** A filter matches when every
+  key/value pair is present and equal: no ranges, `in`, prefix, negation, or
+  nesting. Equality filtering is supported uniformly across `bm25`, `dense`, and
+  `hybrid` modes via `Retriever.search`, REST `/v1/search`, MCP `search`,
+  `grk search --filter`, and `grk answer --filter`, with bounded key count,
+  key/value lengths, and key charset validation at the API and CLI boundaries.
 - **A filtered dense search costs O(corpus).** Metadata is one JSON blob, not
   columns, and the store keeps caller-controlled values out of LanceDB
   `WHERE` predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole

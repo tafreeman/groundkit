@@ -21,7 +21,9 @@ import logging
 import math
 import re
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from groundkit.index.filtering import matches_filter
 
 if TYPE_CHECKING:
     from groundkit.contracts import Chunk
@@ -146,7 +148,13 @@ class BM25Index:
             self._doc_norms = [0.0] * len(self._doc_lengths)
         logger.debug("BM25 index now holds %d chunks", len(self._chunks))
 
-    def search(self, query: str, *, top_k: int = 5) -> list[tuple[Chunk, float]]:
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[tuple[Chunk, float]]:
         """Search the index with a BM25 query.
 
         Only chunks holding at least one query term are scored (GK-018), so
@@ -160,6 +168,10 @@ class BM25Index:
         Args:
             query: The search query string.
             top_k: Maximum number of results to return.
+            metadata_filter: Optional equality filter keeping only chunks whose
+                metadata contains every specified key/value pair. Applied
+                before selecting ``top_k`` so filtering never truncates
+                eligible matches.
 
         Returns:
             ``(chunk, score)`` pairs ranked by descending BM25 score, each
@@ -213,12 +225,19 @@ class BM25Index:
         # and include doc_idx as the final tie-breaker so byte-identical chunks
         # keep ascending insertion order.
         tie_keys = self._tie_keys
+        chunks = self._chunks
         top_items = heapq.nsmallest(
             top_k,
-            ((doc_idx, score) for doc_idx, score in scores.items() if score > 0.0),
+            (
+                (doc_idx, score)
+                for doc_idx, score in scores.items()
+                if score > 0.0
+                and (
+                    not metadata_filter or matches_filter(chunks[doc_idx].metadata, metadata_filter)
+                )
+            ),
             key=lambda item: (-item[1], tie_keys[item[0]], item[0]),
         )
-        chunks = self._chunks
         return [(chunks[doc_idx], score) for doc_idx, score in top_items]
 
     @classmethod

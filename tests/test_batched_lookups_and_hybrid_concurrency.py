@@ -423,10 +423,16 @@ def test_hybrid_search_runs_bm25_and_dense_concurrently(tmp_path: Path) -> None:
         def index_chunks(self, chunks: list[Chunk]) -> None:
             self._inner.index_chunks(chunks)
 
-        def search(self, query: str, top_k: int = 5) -> list[tuple[Chunk, float]]:
+        def search(
+            self,
+            query: str,
+            *,
+            top_k: int = 5,
+            metadata_filter: dict[str, object] | None = None,
+        ) -> list[tuple[Chunk, float]]:
             self._loop.call_soon_threadsafe(self._bm25_started.set)
             self.saw_dense_concurrently = self._dense_started.wait(timeout=3.0)
-            return self._inner.search(query, top_k=top_k)
+            return self._inner.search(query, top_k=top_k, metadata_filter=metadata_filter)
 
     class _BarrierEmbedder:
         def __init__(

@@ -12,7 +12,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 
 from groundkit.config import RetrievalConfig
 from groundkit.contracts import (
@@ -248,6 +248,7 @@ class Retriever:
         top_k: int | None = None,
         *,
         mode: SearchMode = "bm25",
+        metadata_filter: dict[str, Any] | None = None,
     ) -> SearchResponse:
         """Search the collection.
 
@@ -275,6 +276,10 @@ class Retriever:
                 (vector only), or ``"hybrid"`` (RRF fusion of both,
                 ADR-0005; the response's ``metadata["stage"]`` reports it
                 as ``"fusion"``).
+            metadata_filter: Optional equality filter keeping only chunks whose
+                metadata contains every specified key/value pair. Applied to
+                every active retrieval branch (BM25, dense, or both in hybrid
+                mode). Never attached to OpenTelemetry spans.
 
         Returns:
             A :class:`SearchResponse` whose results each carry a resolvable
@@ -325,21 +330,35 @@ class Retriever:
                 metadata: dict[str, object]
                 stage: Stage
                 if mode == "bm25":
-                    pairs = await self._bm25_search(query, k)
+                    pairs = await self._bm25_search(query, k, metadata_filter=metadata_filter)
                     results = await self._resolve(pairs, lookup, apply_threshold=True)
                     stage = "bm25"
                     metadata = {"stage": stage, "top_k": k}
                 elif mode == "dense":
                     embedder, vector_store = self._require_dense(mode)
-                    pairs = await self._dense_candidates(query, k, lookup, embedder, vector_store)
+                    pairs = await self._dense_candidates(
+                        query,
+                        k,
+                        lookup,
+                        embedder,
+                        vector_store,
+                        metadata_filter=metadata_filter,
+                    )
                     results = await self._resolve(pairs, lookup, apply_threshold=True)
                     stage = "dense"
                     metadata = {"stage": stage, "top_k": k}
                 elif mode == "hybrid":
                     embedder, vector_store = self._require_dense(mode)
                     bm25_pairs, dense_pairs = await asyncio.gather(
-                        self._bm25_search(query, k),
-                        self._dense_candidates(query, k, lookup, embedder, vector_store),
+                        self._bm25_search(query, k, metadata_filter=metadata_filter),
+                        self._dense_candidates(
+                            query,
+                            k,
+                            lookup,
+                            embedder,
+                            vector_store,
+                            metadata_filter=metadata_filter,
+                        ),
                     )
                     fused = reciprocal_rank_fusion(
                         [bm25_pairs, dense_pairs], rrf_k=self._config.rrf_k, top_k=k
@@ -436,7 +455,13 @@ class Retriever:
             )
         return self._embedder, self._vector_store
 
-    async def _bm25_search(self, query: str, k: int) -> list[tuple[Chunk, float]]:
+    async def _bm25_search(
+        self,
+        query: str,
+        k: int,
+        *,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[tuple[Chunk, float]]:
         """Score the whole corpus off the event loop.
 
         :meth:`~groundkit.index.bm25.BM25Index.search` is synchronous and
@@ -502,7 +527,9 @@ class Retriever:
             ``(chunk, score)`` pairs exactly as
             :meth:`~groundkit.index.bm25.BM25Index.search` returns them.
         """
-        return await asyncio.to_thread(self._bm25.search, query, top_k=k)
+        return await asyncio.to_thread(
+            self._bm25.search, query, top_k=k, metadata_filter=metadata_filter
+        )
 
     async def _dense_candidates(
         self,
@@ -511,6 +538,8 @@ class Retriever:
         lookup: _DocumentRecordLookup,
         embedder: EmbeddingProtocol,
         vector_store: VectorStoreProtocol,
+        *,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Embed ``query`` and return snapshot-filtered dense ``(chunk, score)`` pairs.
 
@@ -554,7 +583,9 @@ class Retriever:
         kept: list[tuple[Chunk, float]] = []
         fetch = k
         for attempt in range(_MAX_SNAPSHOT_FETCH_ATTEMPTS):
-            pairs = await vector_store.search(embedding, top_k=fetch)
+            pairs = await vector_store.search(
+                embedding, top_k=fetch, metadata_filter=metadata_filter
+            )
             kept = await self._apply_snapshot_filter(pairs, lookup)
             if len(kept) >= k or len(pairs) < fetch:
                 # Enough survivors, or the store returned less than asked and
