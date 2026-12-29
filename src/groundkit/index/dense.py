@@ -104,6 +104,7 @@ from typing import Any, Final
 
 from groundkit.contracts import Chunk, CollectionManifest
 from groundkit.errors import StorageError
+from groundkit.index.filtering import matches_filter as _matches_filter
 from groundkit.index.protocols import MetadataStoreProtocol, VectorStoreProtocol
 
 #: Score floor: cosine similarity is clamped to this before it ever reaches
@@ -235,25 +236,6 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return dot / (norm_a * norm_b)
-
-
-def _matches_filter(metadata: dict[str, Any], metadata_filter: dict[str, Any] | None) -> bool:
-    """True if ``metadata`` contains every ``(key, value)`` pair in ``metadata_filter``.
-
-    The single filtering rule shared by both stores (ADR-0001 hazard 3): a
-    ``None`` or empty filter matches everything (no-op), and a filter key
-    absent from ``metadata`` never matches — there is no partial credit.
-
-    Args:
-        metadata: A chunk's metadata dict.
-        metadata_filter: Required key/value pairs, or ``None`` for no filter.
-
-    Returns:
-        Whether ``metadata`` satisfies ``metadata_filter``.
-    """
-    if not metadata_filter:
-        return True
-    return all(key in metadata and metadata[key] == value for key, value in metadata_filter.items())
 
 
 def _sort_by_score(scored: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:

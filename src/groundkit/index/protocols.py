@@ -437,8 +437,18 @@ class LexicalIndexProtocol(Protocol):
         """Incrementally add chunks to the index. Existing chunks are preserved."""
         ...
 
-    def search(self, query: str, *, top_k: int = 5) -> list[tuple[Chunk, float]]:
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[tuple[Chunk, float]]:
         """Return ``(chunk, score)`` pairs ranked by descending relevance.
+
+        ``metadata_filter`` keeps only chunks whose metadata contains all
+        specified key/value pairs — applied before selecting ``top_k`` so
+        filtering never truncates eligible matches.
 
         Scores are ``>= 0.0``. An empty query or an empty index returns
         ``[]``.
