@@ -1029,6 +1029,8 @@ async def _cmd_delete(args: argparse.Namespace) -> int:
     else:
         print(_format_delete_report(report, dense=vector_store is not None))
     return 0
+
+
 def _parse_metadata_filters(raw_filters: list[str] | None) -> dict[str, MetadataFilterValue] | None:
     """Parse repeatable ``--filter KEY=VALUE`` CLI flags into an equality filter dict.
 
