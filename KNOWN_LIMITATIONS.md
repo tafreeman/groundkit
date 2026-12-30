@@ -118,8 +118,9 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   deletion.** An emptied
   local file loads as `[]` and the indexer prunes its stored document. A fetched
   page that decodes or extracts to no text is an `IngestionError`, and the
-  index keeps any stored copy. There is no per-document delete command to drop a URL
-  document.
+  index keeps any stored copy. To remove a retired or broken URL document
+  explicitly, run `grk delete <url> --collection <name>` (or call
+  `Indexer.delete_source` / `Indexer.delete_document` from Python).
 - **The URL loader refuses a credential in a URL by parameter name, and the name
   list is not exhaustive.** It always refuses userinfo (`user:pass@host`).
   `Document.source` holds the URL verbatim, so a credential under a name not in
@@ -142,15 +143,18 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   bounds it, because the loader refuses a body past `DEFAULT_MAX_BYTES` rather
   than truncating it, and a truncated read would give offsets into a partial document.
   The snapshot and scratch writes run off the event loop.
-- **Snapshot cleanup is per document; collection-level deletion does not exist.** The
+- **Per-document snapshot cleanup is best-effort and there is no `grk gc`.** The
   indexer cleans up snapshots one document at a time. On an unchanged skip it removes the
   new fetch's duplicate and keeps the stored copy, and on a replace, delete or prune it
-  removes the old document's copy (ADR-0023). Nothing deletes a whole collection, so
-  removing one means a manual `rm` of `<collection>.sqlite3`, `<collection>.lance` and
-  `<collection>.snapshots/`. Cleanup is best-effort: a snapshot the indexer cannot unlink
-  (permissions, a Windows share violation) is a logged warning, the next ingest of that
-  source retries it, and there is no `grk gc`. A backup must cover all three artifacts; a
-  restore from the `.sqlite3` alone cannot verify a `snapshot` citation.
+  removes the old document's copy (ADR-0023). To delete an entire collection and all of
+  its on-disk artifacts (`<collection>.sqlite3` plus WAL/SHM sidecars,
+  `<collection>.lance`, and `<collection>.snapshots/`), run
+  `grk delete --collection <name> --drop-collection --yes` (or call
+  `groundkit.indexer.delete_collection`). Per-document snapshot cleanup remains
+  best-effort: a snapshot the indexer cannot unlink (permissions, a Windows share
+  violation) is a logged warning, the next ingest of that source retries it, and there is
+  no `grk gc`. A backup must cover all three artifacts; a restore from the `.sqlite3`
+  alone cannot verify a `snapshot` citation.
 - **On Windows the snapshot symlink guard is a no-op.** `O_NOFOLLOW` does not
   exist there, so `utils/path_safety.py` uses `0` and nothing follows or refuses
   a symlinked snapshot path. Both regression tests skip on win32, and CI runs Linux.

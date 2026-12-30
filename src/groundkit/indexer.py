@@ -34,6 +34,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -46,9 +47,11 @@ from groundkit.config import ChunkingConfig
 from groundkit.errors import ConfigurationError, IngestionError, StorageError
 from groundkit.identity import identity_of, validate_dense_pair
 from groundkit.index.dense import verify_dense_side_present
+from groundkit.index.metadata import collection_store_exists, validate_collection_name
 from groundkit.index.protocols import (
     BatchMetadataStoreProtocol,
     BatchVectorStoreProtocol,
+    DocumentRecordStoreProtocol,
     DocumentReplacement,
 )
 from groundkit.ingestion.chunking import RecursiveChunker
@@ -157,6 +160,42 @@ class IndexReport(BaseModel):
     vectors_deleted: int = Field(default=0, ge=0)
 
 
+class DeleteReport(BaseModel):
+    """Outcome of deleting one indexed document across all collection stores.
+
+    Attributes:
+        documents_deleted: Number of document rows removed from SQLite.
+        chunks_deleted: Number of chunk rows removed from SQLite.
+        vectors_deleted: Number of vectors removed from the dense store
+            (always ``0`` on a BM25-only collection).
+        snapshots_deleted: Number of URL snapshot files removed from disk
+            (``1`` when a stored snapshot existed and was unlinked, else ``0``).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    documents_deleted: int = Field(ge=0)
+    chunks_deleted: int = Field(ge=0)
+    vectors_deleted: int = Field(default=0, ge=0)
+    snapshots_deleted: int = Field(default=0, ge=0)
+
+
+class CollectionDeleteReport(BaseModel):
+    """Outcome of dropping an entire collection and its on-disk artifacts.
+
+    Attributes:
+        collection: Name of the deleted collection.
+        removed_artifacts: Basenames of on-disk files and directories removed
+            from the index directory (e.g. ``<name>.sqlite3``, ``<name>.lance``,
+            ``<name>.snapshots``).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    collection: str
+    removed_artifacts: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class _SourceOutcome:
     """Per-source tally returned by :meth:`Indexer._process` (module-private).
@@ -261,7 +300,7 @@ class Indexer:
     def __init__(
         self,
         store: MetadataStoreProtocol,
-        loader: LoaderProtocol,
+        loader: LoaderProtocol | None = None,
         chunker: ChunkerProtocol | None = None,
         chunking_config: ChunkingConfig | None = None,
         *,
@@ -276,21 +315,33 @@ class Indexer:
             raise ValueError(f"max_batch_documents must be >= 1, got {max_batch_documents}")
         if max_batch_chunks < 1:
             raise ValueError(f"max_batch_chunks must be >= 1, got {max_batch_chunks}")
-        # The dense pair is validated at construction, not discovered
-        # mid-ingest: half a dense path is always a caller bug, and each
-        # half fails differently (see the messages), so name the missing one.
-        validate_dense_pair(
-            embedder,
-            vector_store,
-            subject="Indexer",
-            without_store=(
-                "with no store to receive them, every vector the embedder produced "
-                "would be silently discarded."
-            ),
-            without_embedder=(
-                "with nothing to produce vectors, the store could never be written to."
-            ),
-        )
+        if loader is not None:
+            # The dense pair is validated at construction, not discovered
+            # mid-ingest: half a dense path is always a caller bug, and each
+            # half fails differently (see the messages), so name the missing one.
+            validate_dense_pair(
+                embedder,
+                vector_store,
+                subject="Indexer",
+                without_store=(
+                    "with no store to receive them, every vector the embedder produced "
+                    "would be silently discarded."
+                ),
+                without_embedder=(
+                    "with nothing to produce vectors, the store could never be written to."
+                ),
+            )
+        elif embedder is not None and vector_store is None:
+            validate_dense_pair(
+                embedder,
+                vector_store,
+                subject="Indexer",
+                without_store=(
+                    "with no store to receive them, every vector the embedder produced "
+                    "would be silently discarded."
+                ),
+                without_embedder="",
+            )
         self._store = store
         self._loader = loader
         self._chunker: ChunkerProtocol
@@ -315,6 +366,168 @@ class Indexer:
         # manifest; see _ensure_manifest for why binding waits for the
         # first real dense write instead of happening here or at run start.
         self._manifest_bound: bool = False
+
+    @classmethod
+    def for_deletion(
+        cls,
+        store: MetadataStoreProtocol,
+        *,
+        vector_store: VectorStoreProtocol | None = None,
+        collection: str | None = None,
+        snapshot_dir: Path | None = None,
+    ) -> Indexer:
+        """Construct a delete-only :class:`Indexer` without a loader or embedder.
+
+        Deleting from a dense-bound collection requires a handle to its
+        ``vector_store`` so LanceDB vectors are removed in lockstep with
+        SQLite, but never requires a live embedding provider. Calling
+        :meth:`index_source` or :meth:`index_directory` on the returned
+        instance raises :class:`~groundkit.errors.ConfigurationError`.
+        """
+        return cls(
+            store,
+            loader=None,
+            vector_store=vector_store,
+            collection=collection,
+            snapshot_dir=snapshot_dir,
+        )
+
+    def _require_loader(self) -> LoaderProtocol:
+        if self._loader is None:
+            raise ConfigurationError(
+                "This Indexer was constructed without a loader (delete-only) and "
+                "cannot ingest documents. Construct Indexer with a loader to ingest."
+            )
+        return self._loader
+
+    async def delete_source(self, source: str) -> DeleteReport:
+        """Delete one indexed document by its source path or URL.
+
+        Normalizes local filesystem paths via ``os.path.realpath`` off the
+        event loop while matching ``http`` and ``https`` URLs verbatim via
+        :func:`_is_url_source`. Follows the dense-first, SQLite-second,
+        snapshot-last ordering invariant of :meth:`_delete_document_everywhere`.
+
+        Wrapped in one OTel span, ``groundkit.delete.delete_source``, attaching
+        only allowlisted attributes (collection name and counts, or failure
+        kind on error) and never attaching ``source``.
+
+        Raises:
+            ConfigurationError: ``source`` is empty, the collection is
+                dense-bound but this indexer has no ``vector_store``, or no
+                indexed document matches ``source``.
+            StorageError: If deleting from the vector store or metadata store
+                fails.
+        """
+        with tracer.start_as_current_span("groundkit.delete.delete_source") as span:
+            try:
+                if not source.strip():
+                    raise ConfigurationError("source must not be empty")
+                await self._verify_delete_capable()
+                if _is_url_source(source):
+                    comparable = source
+                else:
+                    comparable = await asyncio.to_thread(os.path.realpath, source)
+                document_id = await self._store.get_document_id(comparable)
+                if document_id is None:
+                    raise ConfigurationError(
+                        f"no indexed document found for source {sanitize_url(source)!r}"
+                    )
+                (
+                    chunks_deleted,
+                    vectors_deleted,
+                    snapshots_deleted,
+                ) = await self._delete_document_everywhere(document_id)
+                report = DeleteReport(
+                    documents_deleted=1,
+                    chunks_deleted=chunks_deleted,
+                    vectors_deleted=vectors_deleted,
+                    snapshots_deleted=snapshots_deleted,
+                )
+            except Exception as exc:
+                span.set_attributes(
+                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
+                )
+                raise
+            span.set_attributes(
+                span_attributes(
+                    collection=self._collection,
+                    document_count=report.documents_deleted,
+                    chunk_count=report.chunks_deleted,
+                )
+            )
+            return report
+
+    async def delete_document(self, document_id: str) -> DeleteReport:
+        """Delete one indexed document by its ``document_id``.
+
+        Follows the dense-first, SQLite-second, snapshot-last ordering
+        invariant of :meth:`_delete_document_everywhere`, and fails closed if
+        no document with ``document_id`` exists in the store.
+
+        Wrapped in one OTel span, ``groundkit.delete.delete_document``,
+        attaching only allowlisted attributes (collection name and counts, or
+        failure kind on error).
+
+        Raises:
+            ConfigurationError: ``document_id`` is empty, the collection is
+                dense-bound but this indexer has no ``vector_store``, or no
+                indexed document matches ``document_id``.
+            StorageError: If deleting from the vector store or metadata store
+                fails.
+        """
+        with tracer.start_as_current_span("groundkit.delete.delete_document") as span:
+            try:
+                if not document_id.strip():
+                    raise ConfigurationError("document_id must not be empty")
+                await self._verify_delete_capable()
+                exists = await self._document_exists(document_id)
+                if not exists:
+                    raise ConfigurationError(
+                        f"no indexed document found with document_id {document_id!r}"
+                    )
+                (
+                    chunks_deleted,
+                    vectors_deleted,
+                    snapshots_deleted,
+                ) = await self._delete_document_everywhere(document_id)
+                report = DeleteReport(
+                    documents_deleted=1,
+                    chunks_deleted=chunks_deleted,
+                    vectors_deleted=vectors_deleted,
+                    snapshots_deleted=snapshots_deleted,
+                )
+            except Exception as exc:
+                span.set_attributes(
+                    span_attributes(collection=self._collection, failure_kind=type(exc).__name__)
+                )
+                raise
+            span.set_attributes(
+                span_attributes(
+                    collection=self._collection,
+                    document_count=report.documents_deleted,
+                    chunk_count=report.chunks_deleted,
+                )
+            )
+            return report
+
+    async def _verify_delete_capable(self) -> None:
+        """Refuse deleting from a dense-bound collection without a ``vector_store``."""
+        if self._vector_store is None and await self._store.get_manifest() is not None:
+            raise ConfigurationError(
+                "This collection has a dense side (it is bound to an embedding "
+                "identity), but this Indexer was built without a vector store. "
+                "Deleting from SQLite without removing vectors would leave orphaned "
+                "vectors in LanceDB. Supply the collection's vector_store (an "
+                "embedder is not required for deletion) or drop the entire collection."
+            )
+
+    async def _document_exists(self, document_id: str) -> bool:
+        """Return True when ``document_id`` is currently stored in SQLite."""
+        if isinstance(self._store, DocumentRecordStoreProtocol):
+            return await self._store.get_document_record(document_id) is not None
+        sources = await self._store.get_document_sources()
+        return document_id in sources
 
     async def index_source(self, source: str) -> IndexReport:
         """Ingest one file into the store (skipping if unchanged).
@@ -355,6 +568,7 @@ class Indexer:
         """
         with tracer.start_as_current_span("groundkit.ingest.index_source") as span:
             try:
+                self._require_loader()
                 await self._verify_identity()
                 outcome = await self._process(source)
                 report = IndexReport(
@@ -478,6 +692,7 @@ class Indexer:
         """
         if max_concurrent < 1:
             raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
+        loader = self._require_loader()
         await self._verify_identity()
 
         root = Path(source_dir)
@@ -485,7 +700,7 @@ class Indexer:
         if not exists or not is_dir:
             raise IngestionError(f"Directory not found: {source_dir!r}")
 
-        extensions = tuple(ext.lower() for ext in self._loader.supported_extensions)
+        extensions = tuple(ext.lower() for ext in loader.supported_extensions)
         try:
             files = await asyncio.to_thread(discover_files, root, extensions)
         except OSError as exc:
@@ -915,7 +1130,7 @@ class Indexer:
                 await self._remove_snapshot(old_id)
         return vectors_written, vectors_deleted
 
-    async def _remove_snapshot(self, document_id: str) -> None:
+    async def _remove_snapshot(self, document_id: str) -> bool:
         """Unlink one document's snapshot, if this collection stores any.
 
         ADR-0023 decision 1: a snapshot exists if and only if a ``documents``
@@ -940,29 +1155,42 @@ class Indexer:
         ``is_within_base`` rather than ``ensure_within_base``, and the shape
         refusal caught rather than propagated, so either rejection is logged
         rather than raised -- matching this method's non-fatal contract.
+
+        Returns:
+            ``True`` when a snapshot file existed and was unlinked; ``False``
+            otherwise.
         """
         snapshot_dir = self._snapshot_dir
         if snapshot_dir is None:
-            return
+            return False
         try:
             path = snapshots.snapshot_path_for(snapshot_dir, document_id)
         except ValueError as exc:
             logger.warning("Refusing to remove a snapshot for document %s: %s", document_id, exc)
-            return
+            return False
         if not is_within_base(path, snapshot_dir):
             logger.warning(
                 "Refusing to remove a snapshot path outside %s for document %s",
                 snapshot_dir,
                 document_id,
             )
-            return
+            return False
+
+        def _unlink_if_exists() -> bool:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
+            return True
+
         try:
-            await asyncio.to_thread(path.unlink, missing_ok=True)
+            return await asyncio.to_thread(_unlink_if_exists)
         except OSError as exc:
             # Litter, not corruption -- see the contract above.
             logger.warning("Could not remove snapshot for document %s: %s", document_id, exc)
+            return False
 
-    async def _delete_document_everywhere(self, document_id: str) -> tuple[int, int]:
+    async def _delete_document_everywhere(self, document_id: str) -> tuple[int, int, int]:
         """Delete one document's vectors, then its SQLite row, reconciling counts.
 
         The class ordering invariant applied to deletion, where it earns
@@ -985,7 +1213,7 @@ class Indexer:
         indexer: no dense delete happened, so there is no count to verify.
 
         Returns:
-            ``(chunks_deleted, vectors_deleted)``.
+            ``(chunks_deleted, vectors_deleted, snapshots_deleted)``.
         """
         vector_store = self._vector_store
         vectors_deleted = 0
@@ -1008,8 +1236,8 @@ class Indexer:
         # at a missing file if the row delete then failed. Without this, the
         # full text of a fetched remote document survived an explicit delete
         # indefinitely (ADR-0023, defect 2).
-        await self._remove_snapshot(document_id)
-        return chunks_deleted, vectors_deleted
+        snapshot_removed = await self._remove_snapshot(document_id)
+        return chunks_deleted, vectors_deleted, 1 if snapshot_removed else 0
 
     async def _prune_missing(self, root: Path, files: list[Path]) -> tuple[int, int]:
         """Delete stored documents under ``root`` whose source no longer exists on disk.
@@ -1096,8 +1324,9 @@ class Indexer:
 
     async def _prepare_source(self, source: str) -> _PreparedSource:
         """Load, hash-compare, prune emptied source, and chunk off the event loop."""
+        loader = self._require_loader()
         try:
-            documents = await self._loader.load(source)
+            documents = await loader.load(source)
         except IngestionError:
             raise
         except Exception as exc:
@@ -1155,8 +1384,9 @@ class Indexer:
             A :class:`_SourceOutcome` tallying this source's documents,
             chunks, and (dense path only) vectors.
         """
+        loader = self._require_loader()
         try:
-            documents = await self._loader.load(source)
+            documents = await loader.load(source)
         except IngestionError:
             raise
         except Exception as exc:
@@ -1247,9 +1477,87 @@ class Indexer:
         document_id = await self._store.get_document_id(comparable)
         if document_id is None:
             return 0, 0
-        _, vectors_deleted = await self._delete_document_everywhere(document_id)
+        _, vectors_deleted, _ = await self._delete_document_everywhere(document_id)
         logger.info("Emptied source, pruning stored document: %s", source)
         return 1, vectors_deleted
+
+
+def delete_collection(index_dir: Path, collection: str) -> CollectionDeleteReport:
+    """Remove an entire collection and all of its on-disk artifacts.
+
+    Validates ``collection`` with :func:`~groundkit.index.metadata.validate_collection_name`,
+    verifies the collection exists with
+    :func:`~groundkit.index.metadata.collection_store_exists` (failing closed
+    without creating any files when absent), checks containment of every target
+    path inside ``index_dir`` via :func:`~groundkit.utils.path_safety.is_within_base`,
+    and removes:
+
+    - ``<collection>.lance`` (when present)
+    - ``<collection>.snapshots/`` (when present)
+    - SQLite ``-wal``/``-shm`` sidecars and ``<collection>.sqlite3``
+
+    The database file goes last. It is what makes the collection exist, so a
+    removal that fails part-way leaves something the caller can delete again,
+    rather than vectors and fetched page text that no command can reach.
+
+    Args:
+        index_dir: Directory containing persisted collection stores.
+        collection: Name of the collection to remove.
+
+    Returns:
+        A :class:`CollectionDeleteReport` naming the removed artifacts.
+
+    Raises:
+        ConfigurationError: ``collection`` is invalid, does not exist in
+            ``index_dir``, differs only in case from an existing collection, or
+            any target path resolves outside ``index_dir`` or is a symlink.
+        StorageError: An underlying filesystem removal failed.
+    """
+    validate_collection_name(collection)
+    if not collection_store_exists(index_dir, collection):
+        raise ConfigurationError(f"collection {collection!r} does not exist in {index_dir}.")
+
+    file_targets = (
+        index_dir / f"{collection}.sqlite3-wal",
+        index_dir / f"{collection}.sqlite3-shm",
+        index_dir / f"{collection}.sqlite3",
+    )
+    dir_targets = (
+        index_dir / f"{collection}.lance",
+        snapshots.snapshot_dir_for(index_dir, collection),
+    )
+
+    for target in (*file_targets, *dir_targets):
+        if target.is_symlink():
+            raise ConfigurationError(
+                f"Refusing to remove symlinked collection artifact in {index_dir}: {target.name}"
+            )
+        if not is_within_base(target, index_dir):
+            raise ConfigurationError(
+                f"Refusing to remove path outside index directory {index_dir}: {target}"
+            )
+    for dir_target in dir_targets:
+        if dir_target.exists() and not dir_target.is_dir():
+            raise StorageError(
+                f"expected directory for collection artifact {dir_target.name} in {index_dir}"
+            )
+
+    removed: list[str] = []
+    try:
+        for dir_target in dir_targets:
+            if dir_target.is_dir():
+                shutil.rmtree(dir_target)
+                removed.append(dir_target.name)
+        for file_target in file_targets:
+            if file_target.exists():
+                file_target.unlink()
+                removed.append(file_target.name)
+    except OSError as exc:
+        raise StorageError(
+            f"failed to delete collection {collection!r} in {index_dir}: {exc.strerror or exc}"
+        ) from exc
+
+    return CollectionDeleteReport(collection=collection, removed_artifacts=tuple(removed))
 
 
 def _partition_by_chunk_budget(

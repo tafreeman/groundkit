@@ -220,8 +220,18 @@ grk ingest ./docs --collection dense --dense
 grk search "your query" --collection dense --mode hybrid
 ```
 
-To convert an existing collection, delete `.groundkit/<collection>.sqlite3`
-and `.groundkit/<collection>.lance`, then run the `--dense` ingest again.
+To convert an existing collection, drop it with `grk delete` and re-ingest with
+`--dense`:
+
+```bash
+grk delete --collection <name> --drop-collection --yes
+grk ingest ./docs --collection <name> --dense
+```
+
+You can also remove a single indexed file or URL document with
+`grk delete <source> --collection <name>` (or `--document-id <id>`), or
+programmatically via `Indexer.delete_source` / `Indexer.delete_document` and
+`delete_collection`.
 
 ### What citation checks do and do not cover
 
