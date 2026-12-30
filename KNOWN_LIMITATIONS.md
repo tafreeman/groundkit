@@ -415,6 +415,12 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   not steady-state inference. On the gated run `recall@10` also reached its
   ceiling on the rerank stage, so on this corpus it cannot discriminate a better
   reranker.
+- **Stage latency leaves out query embedding.** `run_eval` embeds every judgment
+  query once, before the first stage, and the dense, fusion and rerank stages reuse
+  those vectors. Their `latency_ms` covers retrieval and reranking only, so it is not
+  comparable with reports from 0.2.2 or earlier, which included one embedding call per
+  query. Scoring is serial by default, and raising `scoring_max_concurrent` adds time
+  spent waiting on other judgments to each figure.
 - **`run_eval` requires a disposable vector store.** It must be empty
   (`ConfigurationError` otherwise) and `run_eval` deletes every vector the run
   writes on exit, including on failure, because stranded vectors make a live collection's

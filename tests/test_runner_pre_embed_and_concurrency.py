@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +33,6 @@ from groundkit.contracts import Chunk, RetrievalResult
 from groundkit.errors import EmbeddingError, EvalError, ProviderNotConfiguredError, RetrievalError
 from groundkit.evals import runner as runner_module
 from groundkit.evals.runner import (
-    DEFAULT_SCORING_MAX_CONCURRENT,
     _CachingEmbedder,
     _score_stages,
     run_eval,
@@ -439,8 +437,23 @@ class TestBatchQueryPreEmbedding:
 class TestScoringBoundedConcurrency:
     """Validation, concurrency cap, bit-for-bit determinism, and sibling settling."""
 
-    def test_default_scoring_max_concurrent_is_positive(self) -> None:
-        assert DEFAULT_SCORING_MAX_CONCURRENT >= 1
+    def test_scoring_is_serial_by_default_so_latency_is_not_queueing_time(
+        self, tmp_path: Path
+    ) -> None:
+        corpus, judgments_path, _ = _build_corpus_and_judgments(tmp_path, num_docs=4)
+        reranker = _TrackingReranker(delay_seconds=0.005)
+
+        asyncio.run(
+            run_eval(
+                corpus,
+                judgments_path,
+                embedder=_RecordingEmbedder(dimensions=32),
+                vector_store=InMemoryVectorStore(),
+                reranker=reranker,
+            )
+        )
+
+        assert reranker.peak == 1
 
     @pytest.mark.parametrize("bad_value", [0, -1])
     def test_invalid_scoring_max_concurrent_raises_before_indexing(
@@ -632,10 +645,10 @@ class TestScoringBoundedConcurrency:
 # ── Before-and-after benchmark tests ───────────────────────────────────────
 
 
-class TestPreEmbedAndConcurrencyBenchmark:
-    """Before-and-after wall-clock benchmark on simulated remote embedding and reranker latency."""
+class TestPreEmbedAndConcurrencyEffect:
+    """What pre-embedding and concurrency change, counted rather than timed."""
 
-    def test_batched_pre_embed_and_bounded_concurrency_beat_serial_wall_clock(
+    def test_concurrent_scoring_overlaps_work_and_matches_the_serial_report(
         self, tmp_path: Path
     ) -> None:
         corpus, judgments_path, _ = _build_corpus_and_judgments(tmp_path, num_docs=6)
@@ -648,7 +661,6 @@ class TestPreEmbedAndConcurrencyBenchmark:
         serial_reranker = _TrackingReranker(delay_seconds=rerank_delay)
         serial_store = _DelayedVectorStore(search_delay=search_delay)
 
-        serial_started = time.perf_counter()
         serial_report = asyncio.run(
             run_eval(
                 corpus,
@@ -659,14 +671,12 @@ class TestPreEmbedAndConcurrencyBenchmark:
                 scoring_max_concurrent=1,
             )
         )
-        serial_elapsed = time.perf_counter() - serial_started
 
         # Concurrent scoring (concurrency=6) with pre-embedding enabled.
         concurrent_embedder = _RecordingEmbedder(dimensions=32, delay_seconds=embed_delay)
         concurrent_reranker = _TrackingReranker(delay_seconds=rerank_delay)
         concurrent_store = _DelayedVectorStore(search_delay=search_delay)
 
-        concurrent_started = time.perf_counter()
         concurrent_report = asyncio.run(
             run_eval(
                 corpus,
@@ -677,16 +687,13 @@ class TestPreEmbedAndConcurrencyBenchmark:
                 scoring_max_concurrent=6,
             )
         )
-        concurrent_elapsed = time.perf_counter() - concurrent_started
 
-        # Simulated pre-optimization baseline: 3 * Q = 18 remote query-embedding
-        # round-trips alone would take 18 * 25ms = 450ms, plus 6 * 25ms = 150ms
-        # serial rerank, plus 18 * 10ms = 180ms serial vector search (~780ms).
-        # With pre-embedding (1 batch) + concurrency=6, concurrent_elapsed should
-        # be materially faster than serial_elapsed and well under the uncached baseline.
+        # Overlapping work and embed-call counts are what make the run faster, and
+        # unlike elapsed time they do not depend on how busy the machine is.
         assert concurrent_reranker.peak > 1
         assert concurrent_store.peak > 1
-        assert concurrent_elapsed < serial_elapsed * 0.75
+        assert serial_reranker.peak == 1
+        assert serial_store.peak == 1
         assert _strip_timing(concurrent_report) == _strip_timing(serial_report)
 
         # Verify query embedding ran once (not 3 * 6 = 18 times) in both runs.
@@ -696,7 +703,7 @@ class TestPreEmbedAndConcurrencyBenchmark:
         # In particular, total embed calls must be far below 3 * Q (18).
         assert len(concurrent_embedder.calls) <= 7
 
-    def test_pre_embedding_eliminates_repeated_remote_embed_latency_vs_uncached_baseline(
+    def test_pre_embedding_removes_the_per_stage_query_embed_calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Compare uncached+serial baseline against pre-embedded+concurrent ``run_eval``."""
@@ -728,7 +735,6 @@ class TestPreEmbedAndConcurrencyBenchmark:
         baseline_embedder = _RecordingEmbedder(dimensions=32, delay_seconds=embed_delay)
         with monkeypatch.context() as mp:
             mp.setattr(runner_module, "_CachingEmbedder", _PassthroughEmbedder)
-            before_started = time.perf_counter()
             baseline_report = asyncio.run(
                 run_eval(
                     corpus,
@@ -739,12 +745,10 @@ class TestPreEmbedAndConcurrencyBenchmark:
                     scoring_max_concurrent=1,
                 )
             )
-            before_elapsed = time.perf_counter() - before_started
 
         # Optimized ("after"): real _CachingEmbedder + scoring_max_concurrent=5.
         after_embedder = _RecordingEmbedder(dimensions=32, delay_seconds=embed_delay)
         after_reranker = _TrackingReranker(delay_seconds=rerank_delay)
-        after_started = time.perf_counter()
         after_report = asyncio.run(
             run_eval(
                 corpus,
@@ -755,7 +759,6 @@ class TestPreEmbedAndConcurrencyBenchmark:
                 scoring_max_concurrent=5,
             )
         )
-        after_elapsed = time.perf_counter() - after_started
 
         # Uncached baseline made 3 * 5 = 15 single-query embed calls during scoring;
         # optimized run made 0 single-query embed calls during scoring.
@@ -764,5 +767,4 @@ class TestPreEmbedAndConcurrencyBenchmark:
         assert len(baseline_single_query_calls) >= 15
         assert len(after_single_query_calls) < len(baseline_single_query_calls)
         assert after_reranker.peak > 1
-        assert after_elapsed < before_elapsed * 0.5
         assert _strip_timing(after_report) == _strip_timing(baseline_report)

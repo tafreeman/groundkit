@@ -153,8 +153,10 @@ class _StagePlan(NamedTuple):
     reranks: bool = False
 
 
-#: Default concurrency limit for per-judgment stage scoring.
-DEFAULT_SCORING_MAX_CONCURRENT: int = 8
+#: Default concurrency limit for per-judgment stage scoring. Serial, because
+#: each judgment's ``latency_ms`` is wall-clock time: judgments scored side by
+#: side wait on one another, and that wait would be published as latency.
+DEFAULT_SCORING_MAX_CONCURRENT: int = 1
 
 
 class _CachingEmbedder:
@@ -359,10 +361,11 @@ async def run_eval(
             judged concurrently during the synthesis pass. Must be at least
             ``1``; validated up front before corpus work starts.
         scoring_max_concurrent: Maximum number of judgments scored
-            concurrently within each retrieval stage. Must be at least ``1``;
-            pass ``1`` to force strict serial execution (e.g. for rate-limited
-            providers or FIFO test doubles). Validated up front before corpus
-            work starts.
+            concurrently within each retrieval stage. Must be at least ``1``,
+            the default, which keeps ``latency_ms`` free of time spent waiting
+            on other judgments. Raise it to finish sooner when the latency
+            percentiles don't matter for the run. Validated up front before
+            corpus work starts.
 
     Note on ``latency_ms`` with dense retrieval:
         When a dense pair is configured, unique judgment queries are
