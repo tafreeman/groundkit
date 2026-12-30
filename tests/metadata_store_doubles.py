@@ -210,6 +210,9 @@ class DelegatingMetadataStore:
     async def get_document_hash(self, source: str) -> str | None:
         return await self._inner.get_document_hash(source)
 
+    async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+        return await self._inner.get_document_hashes(sources)
+
     async def get_document_id(self, source: str) -> str | None:
         return await self._inner.get_document_id(source)
 

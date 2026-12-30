@@ -708,9 +708,18 @@ class Indexer:
 
         semaphore = asyncio.Semaphore(max_concurrent)
 
-        async def _prepare_one(path: Path) -> _PreparedSource:
+        async def _prepare_one(
+            path: Path,
+            *,
+            prefetched_hashes: dict[str, str] | None = None,
+            prefetched_sources: frozenset[str] | None = None,
+        ) -> _PreparedSource:
             async with semaphore:
-                return await self._prepare_source(str(path))
+                return await self._prepare_source(
+                    str(path),
+                    prefetched_hashes=prefetched_hashes,
+                    prefetched_sources=prefetched_sources,
+                )
 
         outcomes: list[_SourceOutcome] = []
         # Raised only after every wave has run, so one unreadable file or failed
@@ -720,13 +729,33 @@ class Indexer:
         # wave before loading the next so peak memory stays bounded.
         for start in range(0, len(files), self._max_batch_documents):
             wave = files[start : start + self._max_batch_documents]
+            prefetched_hashes: dict[str, str] | None = None
+            prefetched_sources: frozenset[str] | None = None
+            if isinstance(self._store, BatchMetadataStoreProtocol):
+                try:
+                    candidates = await asyncio.to_thread(_wave_source_candidates, wave)
+                    prefetched_hashes = await self._store.get_document_hashes(candidates)
+                    prefetched_sources = frozenset(candidates)
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    continue
+
             # return_exceptions=True: a bare gather propagates the first failure
             # immediately and cancels every in-flight sibling. Letting every
             # sibling in the wave settle preserves deterministic path-ordered
             # error propagation and ensures completed siblings are not abandoned
             # mid-flight.
             settled = await asyncio.gather(
-                *(_prepare_one(path) for path in wave), return_exceptions=True
+                *(
+                    _prepare_one(
+                        path,
+                        prefetched_hashes=prefetched_hashes,
+                        prefetched_sources=prefetched_sources,
+                    )
+                    for path in wave
+                ),
+                return_exceptions=True,
             )
 
             prepared_docs: list[_PreparedDocument] = []
@@ -1322,7 +1351,13 @@ class Indexer:
 
         return len(missing_ids), vectors_deleted
 
-    async def _prepare_source(self, source: str) -> _PreparedSource:
+    async def _prepare_source(
+        self,
+        source: str,
+        *,
+        prefetched_hashes: dict[str, str] | None = None,
+        prefetched_sources: frozenset[str] | None = None,
+    ) -> _PreparedSource:
         """Load, hash-compare, prune emptied source, and chunk off the event loop."""
         loader = self._require_loader()
         try:
@@ -1342,7 +1377,14 @@ class Indexer:
         skipped = 0
         for doc in documents:
             doc_hash = _processing_fingerprint(doc, self._chunker, self._chunking_config)
-            stored = await self._store.get_document_hash(doc.source)
+            if (
+                prefetched_hashes is not None
+                and prefetched_sources is not None
+                and doc.source in prefetched_sources
+            ):
+                stored = prefetched_hashes.get(doc.source)
+            else:
+                stored = await self._store.get_document_hash(doc.source)
             if stored == doc_hash:
                 logger.debug("Unchanged, skipping: %s", doc.source)
                 await self._remove_snapshot(doc.document_id)
@@ -1558,6 +1600,13 @@ def delete_collection(index_dir: Path, collection: str) -> CollectionDeleteRepor
         ) from exc
 
     return CollectionDeleteReport(collection=collection, removed_artifacts=tuple(removed))
+
+
+def _wave_source_candidates(paths: list[Path]) -> list[str]:
+    """Return deduplicated realpath and raw source strings for a wave of files."""
+    raw = [str(path) for path in paths]
+    resolved = [os.path.realpath(s) for s in raw]
+    return list(dict.fromkeys((*resolved, *raw)))
 
 
 def _partition_by_chunk_budget(
