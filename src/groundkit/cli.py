@@ -62,7 +62,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from groundkit import __version__, snapshots
-from groundkit._cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
+from groundkit._cli_common import (
+    build_reranker_from_args,
+    dense_store_path,
+    embed_flags_supplied,
+    resolve_embedding_args,
+    validate_rerank_args,
+)
 from groundkit.answer import AnswerPipeline, AnswerReport
 from groundkit.config import (
     DEFAULT_CHAT_MODEL,
@@ -72,7 +78,7 @@ from groundkit.config import (
     resolve_chat_config,
 )
 from groundkit.contracts import Citation
-from groundkit.errors import ConfigurationError, EvalError, GroundkitError
+from groundkit.errors import ConfigurationError, EvalError, GroundkitError, RetrievalError
 from groundkit.evals.delta import StageDelta, derive_rerank_attribution, derive_stage_deltas
 from groundkit.evals.echo import (
     DEFAULT_ECHO_REPORT_PATH,
@@ -112,7 +118,7 @@ from groundkit.providers.synthesis import Synthesizer
 # reranker actually loads a model. `grk --help` on a base install therefore
 # costs nothing, and `--rerank` fails at first use with the typed error that
 # names the install command.
-from groundkit.retrieval.rerank import DEFAULT_RERANK_MODEL, CrossEncoderReranker
+from groundkit.retrieval.rerank import DEFAULT_RERANK_MODEL
 from groundkit.retrieval.search import MAX_TOP_K
 from groundkit.runtime import CollectionRuntime
 
@@ -135,9 +141,14 @@ from groundkit.telemetry import configure_logging, configure_tracing
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from typing import Any
 
+    from groundkit.answer import SearchCallable
+    from groundkit.contracts import SearchResponse
     from groundkit.index.protocols import VectorStoreProtocol
     from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
+    from groundkit.retrieval.protocols import RerankerProtocol
+    from groundkit.retrieval.search import SearchMode
 
 
 #: Characters of chunk content shown per result in text output.
@@ -260,6 +271,20 @@ def _build_parser() -> argparse.ArgumentParser:
             "filtering; duplicate keys or malformed entries are rejected."
         ),
     )
+    search.add_argument(
+        "--rerank",
+        action="store_true",
+        help=(
+            "Rerank retrieved candidates with a local cross-encoder (over-fetching "
+            f"{MAX_TOP_K} candidates and truncating to --top-k). Requires the optional "
+            "'rerank' extra: pip install groundkit[rerank]."
+        ),
+    )
+    search.add_argument(
+        "--rerank-model",
+        default=None,
+        help=f"Cross-encoder for --rerank (default: {DEFAULT_RERANK_MODEL}).",
+    )
     _add_embedding_args(search)
     search.set_defaults(func=_cmd_search)
 
@@ -310,6 +335,20 @@ def _build_parser() -> argparse.ArgumentParser:
             "Require chunk metadata KEY to equal VALUE. Repeatable for AND "
             "filtering; duplicate keys or malformed entries are rejected."
         ),
+    )
+    answer.add_argument(
+        "--rerank",
+        action="store_true",
+        help=(
+            "Rerank retrieved candidates with a local cross-encoder before synthesis "
+            f"(over-fetching {MAX_TOP_K} candidates and truncating to --top-k). Requires "
+            "the optional 'rerank' extra: pip install groundkit[rerank]."
+        ),
+    )
+    answer.add_argument(
+        "--rerank-model",
+        default=None,
+        help=f"Cross-encoder for --rerank (default: {DEFAULT_RERANK_MODEL}).",
     )
     answer.add_argument("--json", action="store_true", help="Emit the full report as JSON.")
     _add_embedding_args(answer)
@@ -1057,23 +1096,80 @@ def _parse_metadata_filters(raw_filters: list[str] | None) -> dict[str, Metadata
     return parsed
 
 
+def _wrap_search_with_reranker(
+    search: SearchCallable,
+    reranker: RerankerProtocol,
+) -> SearchCallable:
+    """Wrap a search callable to over-fetch ``MAX_TOP_K`` candidates and rerank.
+
+    Satisfies :class:`~groundkit.answer.SearchCallable` so both ``grk search``
+    and ``grk answer`` share one over-fetch + rerank + metadata-stamping path
+    without modifying :meth:`Retriever.search` (ADR-0012 decision 2).
+    """
+
+    async def _reranking_search(
+        query: str,
+        top_k: int | None = None,
+        *,
+        mode: SearchMode = "bm25",
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> SearchResponse:
+        effective_top_k = top_k if top_k is not None else RetrievalConfig().top_k
+        if not 1 <= effective_top_k <= MAX_TOP_K:
+            raise RetrievalError(f"top_k must be between 1 and {MAX_TOP_K}, got {effective_top_k}")
+        response = await search(
+            query,
+            top_k=MAX_TOP_K,
+            mode=mode,
+            metadata_filter=metadata_filter,
+        )
+        reranked = await reranker.rerank(query, list(response.results), top_k=effective_top_k)
+        metadata = {
+            **response.metadata,
+            "reranked": True,
+            "rerank_model": getattr(reranker, "model_name", type(reranker).__name__),
+            "rerank_input_depth": MAX_TOP_K,
+        }
+        return response.model_copy(
+            update={
+                "results": reranked,
+                "total_results": len(reranked),
+                "metadata": metadata,
+            }
+        )
+
+    return _reranking_search
+
+
 async def _cmd_search(args: argparse.Namespace) -> int:
     if args.mode == "bm25" and embed_flags_supplied(args):
         raise ConfigurationError(
             "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
             "--mode dense or --mode hybrid; bm25 mode never touches the dense path"
         )
+    reranker = build_reranker_from_args(args)
+    if reranker is not None and args.top_k is not None and not 1 <= args.top_k <= MAX_TOP_K:
+        raise ConfigurationError(f"--top-k must be between 1 and {MAX_TOP_K}, got {args.top_k}")
     metadata_filter = _parse_metadata_filters(args.filter)
 
     runtime, embedder = await _open_read_runtime(args)
     try:
         acquired = await runtime.acquire()
-        response = await acquired.retriever.search(
-            args.query,
-            top_k=args.top_k,
-            mode=args.mode,
-            metadata_filter=metadata_filter,
-        )
+        if reranker is not None:
+            search_fn = _wrap_search_with_reranker(acquired.retriever.search, reranker)
+            response = await search_fn(
+                args.query,
+                top_k=args.top_k,
+                mode=args.mode,
+                metadata_filter=metadata_filter,
+            )
+        else:
+            response = await acquired.retriever.search(
+                args.query,
+                top_k=args.top_k,
+                mode=args.mode,
+                metadata_filter=metadata_filter,
+            )
     finally:
         # aclose() closes the store the runtime owns; the embedder it was
         # handed is ours to close, and it never is.
@@ -1103,6 +1199,9 @@ async def _cmd_answer(args: argparse.Namespace) -> int:
             "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
             "--mode dense or --mode hybrid; bm25 mode never touches the dense path"
         )
+    reranker = build_reranker_from_args(args)
+    if reranker is not None and args.top_k is not None and not 1 <= args.top_k <= MAX_TOP_K:
+        raise ConfigurationError(f"--top-k must be between 1 and {MAX_TOP_K}, got {args.top_k}")
     metadata_filter = _parse_metadata_filters(args.filter)
 
     runtime, embedder = await _open_read_runtime(args)
@@ -1113,8 +1212,13 @@ async def _cmd_answer(args: argparse.Namespace) -> int:
         # alone called.
         acquired = await runtime.acquire()
         chat = build_chat(_resolve_chat_config(args))
+        search_fn: SearchCallable = (
+            _wrap_search_with_reranker(acquired.retriever.search, reranker)
+            if reranker is not None
+            else acquired.retriever.search
+        )
         pipeline = AnswerPipeline(
-            acquired.retriever.search,
+            search_fn,
             Synthesizer(chat),
             rewriter=QueryRewriter(chat) if args.rewrite else None,
             judge=FaithfulnessJudge(chat) if args.judge else None,
@@ -1200,15 +1304,14 @@ def _validate_eval_flags(args: argparse.Namespace) -> None:
             "--embed-provider/--embed-model/--embed-dimensions/--embed-base-url require "
             "--dense; without --dense the eval runs the BM25 baseline stage only"
         )
-    if not args.rerank and args.rerank_model is not None:
-        # Same fail-closed rule the --embed-* flags follow: a flag that
-        # configures a path the run will not take is a mistake to name, not
-        # one to ignore. Silently accepting it lets someone believe they
-        # measured a model the run never loaded.
-        raise ConfigurationError(
-            "--rerank-model requires --rerank; without --rerank there is no rerank "
-            "stage for it to configure"
-        )
+    # Same fail-closed rule the --embed-* flags follow: a flag that
+    # configures a path the run will not take is a mistake to name, not
+    # one to ignore. Silently accepting it lets someone believe they
+    # measured a model the run never loaded.
+    validate_rerank_args(
+        args,
+        reason="without --rerank there is no rerank stage for it to configure",
+    )
     if not args.synthesis and _chat_flags_supplied(args):
         # The same fail-closed rule the --embed-* flags follow.
         raise ConfigurationError(
@@ -1248,8 +1351,9 @@ async def _cmd_eval(args: argparse.Namespace) -> int:
             # to persist into and nothing that would outlive the run.
             embedder = build_embedder(resolve_embedding_args(args))
             vector_store = InMemoryVectorStore()
-        reranker = (
-            CrossEncoderReranker(args.rerank_model or DEFAULT_RERANK_MODEL) if args.rerank else None
+        reranker = build_reranker_from_args(
+            args,
+            reason="without --rerank there is no rerank stage for it to configure",
         )
         if args.synthesis:
             # Built once, here, and reused below for the echo check too:

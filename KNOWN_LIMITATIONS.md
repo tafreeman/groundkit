@@ -227,13 +227,14 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
   `last_rebuild_seconds` (ADR-0026). Nothing persists them, so a restart or an
   LRU eviction of the collection runtime resets them to zero, which means "no
   data", not "no rebuilds". Nothing aggregates them across processes.
-- **The cross-encoder reranker is not part of `grk search`.** It is reachable
-  through `grk eval --rerank` and through the service (`grk serve --rerank`, then
-  `rerank: true` per request); `Retriever.search` and `grk search` never call it
+- **The cross-encoder reranker is not part of `Retriever.search` or `SearchMode`.**
+  It is reachable from the CLI through `grk search --rerank`, `grk answer --rerank`,
+  and `grk eval --rerank`, and through the service (`grk serve --rerank`, then
+  `rerank: true` per request); `Retriever.search` itself never calls it
   (ADR-0012 decision 2), and `SearchMode` stays `bm25 | dense | hybrid`. The rerank
   path over-fetches candidates to `MAX_TOP_K` and truncates to `top_k` after
-  reranking,
-  so a reranker cannot recover a document the upstream stage never retrieved.
+  reranking, so a reranker cannot recover a document the upstream stage never
+  retrieved.
 - **A reranked hybrid search returns a ranking `--mode hybrid` never produces.**
   RRF is not depth-invariant: it sums `1/(rrf_k + rank)` over the rankings a
   chunk appears in at the fetched depth, so fusing at the wider rerank depth is a

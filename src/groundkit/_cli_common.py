@@ -12,6 +12,8 @@ import argparse
 from pathlib import Path
 
 from groundkit.config import EmbeddingConfig, resolve_embedding_config
+from groundkit.errors import ConfigurationError
+from groundkit.retrieval.rerank import DEFAULT_RERANK_MODEL, CrossEncoderReranker
 
 #: ``--embed-*`` flags shared by ``ingest --dense`` and ``search --mode
 #: {dense,hybrid}``, and the ``argparse.Namespace`` attribute each maps to.
@@ -66,3 +68,47 @@ def dense_store_path(index_dir: Path, collection: str) -> Path:
     interpolates it into a path and checks nothing.
     """
     return index_dir / f"{collection}.lance"
+
+
+def validate_rerank_args(
+    args: argparse.Namespace,
+    *,
+    reason: str = "without --rerank there is no reranker for it to configure",
+) -> None:
+    """Fail closed when ``--rerank-model`` is supplied without ``--rerank``.
+
+    Args:
+        args: Parsed CLI namespace containing ``rerank`` and ``rerank_model``.
+        reason: Trailing clause appended after ``"--rerank-model requires --rerank; "``.
+
+    Raises:
+        ConfigurationError: ``args.rerank_model`` was supplied while ``args.rerank``
+            is false.
+    """
+    if not args.rerank and args.rerank_model is not None:
+        raise ConfigurationError(f"--rerank-model requires --rerank; {reason}")
+
+
+def build_reranker_from_args(
+    args: argparse.Namespace,
+    *,
+    reason: str = "without --rerank there is no reranker for it to configure",
+) -> CrossEncoderReranker | None:
+    """Validate ``--rerank`` / ``--rerank-model`` and construct a reranker when enabled.
+
+    Constructing :class:`~groundkit.retrieval.rerank.CrossEncoderReranker` is
+    lazy and never imports ``torch`` or ``sentence_transformers``; model loading
+    happens on the first :meth:`~CrossEncoderReranker.rerank` call.
+
+    Returns:
+        A :class:`~groundkit.retrieval.rerank.CrossEncoderReranker` configured
+        with ``args.rerank_model`` (defaulting to :data:`DEFAULT_RERANK_MODEL`)
+        when ``args.rerank`` is true, otherwise ``None``.
+
+    Raises:
+        ConfigurationError: ``--rerank-model`` was supplied without ``--rerank``.
+    """
+    validate_rerank_args(args, reason=reason)
+    if not args.rerank:
+        return None
+    return CrossEncoderReranker(args.rerank_model or DEFAULT_RERANK_MODEL)
