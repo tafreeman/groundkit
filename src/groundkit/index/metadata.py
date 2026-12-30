@@ -560,6 +560,48 @@ class SQLiteMetadataStore:
 
         return await self._run(_op)
 
+    async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+        """Return ``{source: content_hash}`` for stored ``sources`` in one batch.
+
+        Implements :class:`~groundkit.index.protocols.BatchMetadataStoreProtocol`:
+        deduplicates ``sources`` preserving first-seen order, omits unseen
+        sources, and chunks the SQL ``IN`` clause by :data:`_SQLITE_IN_CHUNK_SIZE`
+        inside a single :meth:`_run` lock acquisition and worker-thread dispatch.
+        Works across all schema versions because ``documents.source`` and
+        ``documents.content_hash`` have existed since schema v1.
+
+        Args:
+            sources: File paths, URLs, or other source identifiers to resolve.
+
+        Returns:
+            Mapping of ``source -> content_hash`` for every requested source
+            currently stored.
+
+        Raises:
+            StorageError: On a backend failure.
+        """
+        unique_sources = list(dict.fromkeys(sources))
+        if not unique_sources:
+            return {}
+
+        def _op() -> dict[str, str]:
+            result: dict[str, str] = {}
+            for offset in range(0, len(unique_sources), _SQLITE_IN_CHUNK_SIZE):
+                batch = unique_sources[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" * len(batch))
+                # Safe: ``placeholders`` is strictly a comma-separated sequence of
+                # ``?`` parameter markers; all sources are passed as bound parameters.
+                query = (
+                    "SELECT source, content_hash "  # noqa: S608
+                    f"FROM documents WHERE source IN ({placeholders})"
+                )
+                cur = self._conn.execute(query, batch)
+                for row in cur.fetchall():
+                    result[str(row[0])] = str(row[1])
+            return result
+
+        return await self._run(_op)
+
     async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
         """Return ``{source: document_id}`` for stored ``sources`` in one batch.
 

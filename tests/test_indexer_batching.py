@@ -1284,3 +1284,321 @@ def test_benchmark_batched_get_document_ids_beats_per_item_lookups_on_64_file_wa
             await store.close()
 
     asyncio.run(run())
+
+
+def test_index_directory_prefetches_hashes_once_per_wave_with_zero_single_hash_calls(
+    tmp_path: Path,
+) -> None:
+    """Batch-capable stores prefetch hashes once per wave and make zero get_document_hash calls."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(10):
+        (docs / f"doc_{i:02d}.md").write_text(f"Initial document {i}.", encoding="utf-8")
+
+    class _CountingHashStore(DelegatingMetadataStore):
+        def __init__(self, inner: SQLiteMetadataStore) -> None:
+            super().__init__(inner)
+            self.get_document_hash_calls: list[str] = []
+            self.get_document_hashes_calls: list[list[str]] = []
+
+        async def get_document_hash(self, source: str) -> str | None:
+            self.get_document_hash_calls.append(source)
+            return await super().get_document_hash(source)
+
+        async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+            batch = list(sources)
+            self.get_document_hashes_calls.append(batch)
+            return await super().get_document_hashes(batch)
+
+    async def run() -> None:
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        store = _CountingHashStore(raw_store)
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=docs),
+                max_batch_documents=4,
+            )
+            # 10 files at max_batch_documents=4 -> 3 waves (4, 4, 2).
+            first = await indexer.index_directory(str(docs))
+            assert first.documents_indexed == 10
+            assert first.documents_skipped == 0
+            assert len(store.get_document_hashes_calls) == 3
+            assert [len(c) for c in store.get_document_hashes_calls] == [4, 4, 2]
+            assert store.get_document_hash_calls == []
+
+            # Unchanged re-index: all 10 skipped via 3 wave prefetches, 0 single lookups.
+            store.get_document_hashes_calls.clear()
+            second = await indexer.index_directory(str(docs))
+            assert second.documents_indexed == 0
+            assert second.documents_skipped == 10
+            assert len(store.get_document_hashes_calls) == 3
+            assert store.get_document_hash_calls == []
+
+            # Edit 3 files across waves -> 3 indexed, 7 skipped, still 3 wave prefetches.
+            for idx in (0, 5, 9):
+                (docs / f"doc_{idx:02d}.md").write_text(
+                    f"Updated document {idx}.", encoding="utf-8"
+                )
+            store.get_document_hashes_calls.clear()
+            third = await indexer.index_directory(str(docs))
+            assert third.documents_indexed == 3
+            assert third.documents_skipped == 7
+            assert len(store.get_document_hashes_calls) == 3
+            assert store.get_document_hash_calls == []
+        finally:
+            await raw_store.close()
+
+    asyncio.run(run())
+
+
+def test_index_directory_prefetch_handles_relative_symlink_and_custom_loader_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative/symlinked paths match realpath prefetch; custom doc.source falls back cleanly."""
+    real_docs = tmp_path / "real_docs"
+    real_docs.mkdir()
+    for i in range(4):
+        (real_docs / f"doc_{i}.md").write_text(f"Body {i}.", encoding="utf-8")
+    link_docs = tmp_path / "link_docs"
+    link_docs.symlink_to(real_docs, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+
+    class _CountingHashStore(DelegatingMetadataStore):
+        def __init__(self, inner: SQLiteMetadataStore) -> None:
+            super().__init__(inner)
+            self.get_document_hash_calls: list[str] = []
+            self.get_document_hashes_calls: list[list[str]] = []
+
+        async def get_document_hash(self, source: str) -> str | None:
+            self.get_document_hash_calls.append(source)
+            return await super().get_document_hash(source)
+
+        async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+            batch = list(sources)
+            self.get_document_hashes_calls.append(batch)
+            return await super().get_document_hashes(batch)
+
+    class _CustomSourceLoader:
+        @property
+        def supported_extensions(self) -> list[str]:
+            return [".md"]
+
+        async def load(self, source: str) -> list[Document]:
+            p = Path(source)
+            return [
+                Document(
+                    content=p.read_text(encoding="utf-8"),
+                    source=f"custom://{p.name}",
+                )
+            ]
+
+    async def run() -> None:
+        # 1. Relative symlinked directory: FileLoader emits realpath sources matching prefetch.
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx_sym", "default")
+        store = _CountingHashStore(raw_store)
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=real_docs))
+            r1 = await indexer.index_directory("link_docs")
+            assert r1.documents_indexed == 4
+            assert len(store.get_document_hashes_calls) == 1
+            assert store.get_document_hash_calls == []
+
+            r2 = await indexer.index_directory("link_docs")
+            assert r2.documents_indexed == 0
+            assert r2.documents_skipped == 4
+            assert len(store.get_document_hashes_calls) == 2
+            assert store.get_document_hash_calls == []
+        finally:
+            await raw_store.close()
+
+        # 2. Custom loader emitting distinct doc.source strings falls back to get_document_hash.
+        raw_custom = await SQLiteMetadataStore.open(tmp_path / "idx_custom", "default")
+        custom_store = _CountingHashStore(raw_custom)
+        try:
+            custom_indexer = Indexer(custom_store, _CustomSourceLoader())
+            c1 = await custom_indexer.index_directory(str(real_docs))
+            assert c1.documents_indexed == 4
+            assert len(custom_store.get_document_hashes_calls) == 1
+            assert len(custom_store.get_document_hash_calls) == 4
+
+            custom_store.get_document_hash_calls.clear()
+            c2 = await custom_indexer.index_directory(str(real_docs))
+            assert c2.documents_indexed == 0
+            assert c2.documents_skipped == 4
+            assert len(custom_store.get_document_hash_calls) == 4
+        finally:
+            await raw_custom.close()
+
+    asyncio.run(run())
+
+
+def test_index_directory_prefetch_error_records_first_error_and_continues_waves(
+    tmp_path: Path,
+) -> None:
+    """If get_document_hashes raises on one wave, later waves still run and first_error raises."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(6):
+        (docs / f"doc_{i:02d}.md").write_text(f"Wave doc {i}.", encoding="utf-8")
+
+    class _FailFirstPrefetchStore(DelegatingMetadataStore):
+        def __init__(self, inner: SQLiteMetadataStore) -> None:
+            super().__init__(inner)
+            self.calls = 0
+
+        async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+            self.calls += 1
+            if self.calls == 1:
+                raise StorageError("simulated prefetch outage on wave 1")
+            return await super().get_document_hashes(sources)
+
+    async def run() -> None:
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        store = _FailFirstPrefetchStore(raw_store)
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs), max_batch_documents=2)
+            with pytest.raises(StorageError, match="simulated prefetch outage on wave 1"):
+                await indexer.index_directory(str(docs))
+
+            # Wave 1 failed prefetch (2 docs); waves 2 and 3 (4 docs) still indexed.
+            assert store.calls == 3
+            assert len(await raw_store.get_document_sources()) == 4
+
+            # Retry indexes the remaining 2 docs and skips the 4 already committed.
+            retry = await indexer.index_directory(str(docs))
+            assert retry.documents_indexed == 2
+            assert retry.documents_skipped == 4
+            assert len(await raw_store.get_document_sources()) == 6
+        finally:
+            await raw_store.close()
+
+    asyncio.run(run())
+
+
+def test_index_directory_minimal_store_falls_back_to_get_document_hash(tmp_path: Path) -> None:
+    """Non-batch stores fall back to get_document_hash with exact incremental parity."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(6):
+        (docs / f"doc_{i}.md").write_text(f"Minimal body {i}.", encoding="utf-8")
+
+    class _MinimalHashCountingStore(RefusingMetadataStore):
+        def __init__(self) -> None:
+            self._docs: dict[str, tuple[str, str]] = {}
+            self._chunks: dict[str, list[Chunk]] = {}
+            self._manifest: Any = None
+            self.get_document_hash_calls: list[str] = []
+
+        async def get_document_hash(self, source: str) -> str | None:
+            self.get_document_hash_calls.append(source)
+            entry = self._docs.get(source)
+            return entry[1] if entry is not None else None
+
+        async def get_document_id(self, source: str) -> str | None:
+            entry = self._docs.get(source)
+            return entry[0] if entry is not None else None
+
+        async def get_document_sources(self) -> dict[str, str]:
+            return {doc_id: src for src, (doc_id, _) in self._docs.items()}
+
+        async def replace_document(
+            self,
+            source: str,
+            document_id: str,
+            content_hash: str,
+            chunks: list[Chunk],
+            *,
+            source_class: SourceClass = "text",
+            extractor: str | None = None,
+        ) -> None:
+            old = self._docs.get(source)
+            if old is not None:
+                self._chunks.pop(old[0], None)
+            self._docs[source] = (document_id, content_hash)
+            self._chunks[document_id] = list(chunks)
+
+        async def get_manifest(self) -> Any:
+            return self._manifest
+
+    async def run() -> None:
+        mstore = _MinimalHashCountingStore()
+        assert not isinstance(mstore, BatchMetadataStoreProtocol)
+        indexer = Indexer(mstore, FileLoader(allowed_base_dir=docs), max_batch_documents=3)
+
+        r1 = await indexer.index_directory(str(docs))
+        assert r1.documents_indexed == 6
+        assert r1.documents_skipped == 0
+        assert len(mstore.get_document_hash_calls) == 6
+
+        mstore.get_document_hash_calls.clear()
+        (docs / "doc_2.md").write_text("Edited body 2.", encoding="utf-8")
+        r2 = await indexer.index_directory(str(docs))
+        assert r2.documents_indexed == 1
+        assert r2.documents_skipped == 5
+        assert len(mstore.get_document_hash_calls) == 6
+
+    asyncio.run(run())
+
+
+def test_benchmark_batched_get_document_hashes_beats_per_item_lookups_on_64_file_wave(
+    tmp_path: Path,
+) -> None:
+    """64-file wave resolves document hashes faster and with 1 _run call via get_document_hashes."""
+    wave_size = 64
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(wave_size):
+        (docs / f"doc_{i:02d}.md").write_text(f"Hash wave document {i}.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs))
+            report = await indexer.index_directory(str(docs))
+            assert report.documents_indexed == wave_size
+
+            sources = [str((docs / f"doc_{i:02d}.md").resolve()) for i in range(wave_size)]
+
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            try:
+                iterations = 5
+                run_calls = 0
+                t0 = time.perf_counter()
+                seq_map: dict[str, str] = {}
+                for _ in range(iterations):
+                    seq_map = {}
+                    for src in sources:
+                        doc_hash = await store.get_document_hash(src)
+                        if doc_hash is not None:
+                            seq_map[src] = doc_hash
+                t_seq = time.perf_counter() - t0
+                seq_runs = run_calls
+
+                run_calls = 0
+                t0 = time.perf_counter()
+                bat_map: dict[str, str] = {}
+                for _ in range(iterations):
+                    bat_map = await store.get_document_hashes(sources)
+                t_bat = time.perf_counter() - t0
+                bat_runs = run_calls
+            finally:
+                store._run = orig_run  # type: ignore[method-assign]
+
+            assert bat_map == seq_map
+            assert len(bat_map) == wave_size
+            assert seq_runs == wave_size * iterations
+            assert bat_runs == iterations
+            assert t_bat < t_seq
+        finally:
+            await store.close()
+
+    asyncio.run(run())

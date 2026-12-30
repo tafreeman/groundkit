@@ -314,16 +314,21 @@ class DocumentReplacement:
 
 @runtime_checkable
 class BatchMetadataStoreProtocol(Protocol):
-    """Optional capability: batch document ID reads and batch replace/delete writes.
+    """Optional capability: batch document hash/ID reads and batch replace/delete writes.
 
     Deliberately not a required member of :class:`MetadataStoreProtocol`
     (following :class:`DocumentRecordStoreProtocol`'s pattern) so custom
     stores and minimal test doubles remain valid without implementing batch
     operations; callers detect this protocol at runtime and fall back to
+    :meth:`MetadataStoreProtocol.get_document_hash`,
     :meth:`MetadataStoreProtocol.get_document_id`,
     :meth:`MetadataStoreProtocol.replace_document`, or
     :meth:`MetadataStoreProtocol.delete_document`.
     """
+
+    async def get_document_hashes(self, sources: Iterable[str]) -> dict[str, str]:
+        """Return ``{source: content_hash}`` for stored sources, omitting unseen sources."""
+        ...
 
     async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
         """Return ``{source: document_id}`` for stored sources, omitting unseen sources."""
