@@ -16,6 +16,7 @@ paths").
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ from groundkit.contracts import Chunk
 from groundkit.errors import StorageError
 from groundkit.index import dense as dense_module
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
+from groundkit.index.filtering import matches_filter
 from groundkit.index.protocols import VectorStoreProtocol
 from test_protocol_conformance import assert_signature_parity
 
@@ -968,5 +970,169 @@ def test_delete_many_removes_multiple_documents_and_validates_ids(
         # Unsafe ID is rejected before reaching any predicate.
         with pytest.raises(StorageError):
             await store.delete_many(["d0", "bad' OR '1'='1"])
+
+    asyncio.run(run())
+
+
+def test_lancedb_search_filters_and_materializes_off_the_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LanceDB post-query filtering and Chunk materialization must run off the loop thread."""
+    filter_threads: list[int] = []
+    chunk_threads: list[int] = []
+    original_matches = matches_filter
+    original_chunk_from_row = dense_module._chunk_from_row
+
+    def _recording_matches(
+        metadata: dict[str, Any], metadata_filter: dict[str, Any] | None
+    ) -> bool:
+        filter_threads.append(threading.get_ident())
+        return original_matches(metadata, metadata_filter)
+
+    def _recording_chunk_from_row(
+        row: dict[str, Any], *, metadata: dict[str, Any] | None = None
+    ) -> Chunk:
+        chunk_threads.append(threading.get_ident())
+        return original_chunk_from_row(row, metadata=metadata)
+
+    monkeypatch.setattr(dense_module, "_matches_filter", _recording_matches)
+    monkeypatch.setattr(dense_module, "_chunk_from_row", _recording_chunk_from_row)
+
+    async def run() -> None:
+        store = await LanceDBVectorStore.open(tmp_path / "lancedb")
+        chunks = [
+            _make_chunk(
+                f"c{i}",
+                "d0",
+                f"passage {i}",
+                chunk_index=i,
+                extra_metadata={"tag": "keep" if i % 2 == 0 else "drop"},
+            )
+            for i in range(6)
+        ]
+        await store.add(chunks, [_unit_vector(0) for _ in chunks])
+        loop_thread = threading.get_ident()
+
+        filtered = await store.search(_unit_vector(0), top_k=2, metadata_filter={"tag": "keep"})
+        assert len(filtered) == 2
+        assert len(filter_threads) == 6
+        assert len(chunk_threads) == 2
+        assert loop_thread not in filter_threads
+        assert loop_thread not in chunk_threads
+
+        chunk_threads.clear()
+        unfiltered = await store.search(_unit_vector(0), top_k=2)
+        assert len(unfiltered) == 2
+        assert len(chunk_threads) == 2
+        assert loop_thread not in chunk_threads
+
+    asyncio.run(run())
+
+
+def test_lancedb_search_materializes_at_most_top_k_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only winning top_k rows construct validated Chunk models; json.loads is not duplicated."""
+    chunk_calls = 0
+    json_loads_calls = 0
+    original_chunk_from_row = dense_module._chunk_from_row
+    original_loads = json.loads
+
+    def _counting_chunk_from_row(
+        row: dict[str, Any], *, metadata: dict[str, Any] | None = None
+    ) -> Chunk:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return original_chunk_from_row(row, metadata=metadata)
+
+    def _counting_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal json_loads_calls
+        json_loads_calls += 1
+        return original_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(dense_module, "_chunk_from_row", _counting_chunk_from_row)
+    monkeypatch.setattr(json, "loads", _counting_loads)
+
+    async def run() -> None:
+        nonlocal chunk_calls, json_loads_calls
+        store = await LanceDBVectorStore.open(tmp_path / "lancedb")
+        chunks = [
+            _make_chunk(
+                f"c{i}",
+                "d0",
+                f"passage {i}",
+                chunk_index=i,
+                extra_metadata={"tag": "keep" if i < 10 else "drop"},
+            )
+            for i in range(20)
+        ]
+        await store.add(chunks, [_unit_vector(0) for _ in chunks])
+
+        # Filtered search: 20 rows scanned, 10 match, only top_k=3 materialized.
+        # json.loads runs once per scanned row (20), not again inside _chunk_from_row.
+        results = await store.search(_unit_vector(0), top_k=3, metadata_filter={"tag": "keep"})
+        assert len(results) == 3
+        assert chunk_calls == 3
+        assert json_loads_calls == 20
+
+        # Zero matching rows: returns [] and never constructs a Chunk.
+        chunk_calls = 0
+        json_loads_calls = 0
+        empty = await store.search(_unit_vector(0), top_k=3, metadata_filter={"tag": "none"})
+        assert empty == []
+        assert chunk_calls == 0
+        assert json_loads_calls == 20
+
+        # Unfiltered (None or {}): json.loads runs only for the top_k winning rows.
+        no_filters: tuple[dict[str, Any] | None, ...] = (None, {})
+        for no_filter in no_filters:
+            chunk_calls = 0
+            json_loads_calls = 0
+            unfiltered = await store.search(_unit_vector(0), top_k=3, metadata_filter=no_filter)
+            assert len(unfiltered) == 3
+            assert chunk_calls == 3
+            assert json_loads_calls == 3
+
+    asyncio.run(run())
+
+
+def test_lancedb_search_filtered_tie_break_matches_in_memory(tmp_path: Path) -> None:
+    """Equal-score tie-breaking on (sha256(content), chunk_index) matches InMemoryVectorStore."""
+
+    async def run() -> None:
+        mem = InMemoryVectorStore()
+        lance = await LanceDBVectorStore.open(tmp_path / "lancedb")
+
+        chunks = [
+            _make_chunk(
+                "dup-hi", "d1", "same content", chunk_index=5, extra_metadata={"tag": "keep"}
+            ),
+            _make_chunk(
+                "dup-lo", "d0", "same content", chunk_index=1, extra_metadata={"tag": "keep"}
+            ),
+            _make_chunk(
+                "other-a", "d0", "alpha content", chunk_index=0, extra_metadata={"tag": "keep"}
+            ),
+            _make_chunk(
+                "other-b", "d0", "beta content", chunk_index=2, extra_metadata={"tag": "keep"}
+            ),
+            _make_chunk(
+                "dropped", "d2", "gamma content", chunk_index=0, extra_metadata={"tag": "drop"}
+            ),
+        ]
+        vectors = [_unit_vector(0) for _ in chunks]
+        await mem.add(chunks, vectors)
+        await lance.add(chunks, vectors)
+
+        mem_results = await mem.search(_unit_vector(0), top_k=3, metadata_filter={"tag": "keep"})
+        lance_results = await lance.search(
+            _unit_vector(0), top_k=3, metadata_filter={"tag": "keep"}
+        )
+
+        assert [
+            (c.chunk_id, c.content, c.chunk_index, round(score, 6)) for c, score in lance_results
+        ] == [(c.chunk_id, c.content, c.chunk_index, round(score, 6)) for c, score in mem_results]
 
     asyncio.run(run())

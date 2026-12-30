@@ -94,6 +94,7 @@ results.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -571,7 +572,11 @@ def _row_from_chunk(chunk: Chunk, vector: list[float]) -> dict[str, Any]:
     }
 
 
-def _chunk_from_row(row: dict[str, Any]) -> Chunk:
+def _chunk_from_row(
+    row: dict[str, Any],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> Chunk:
     """Reconstruct a :class:`Chunk` from a persisted LanceDB row.
 
     Every field :func:`_row_from_chunk` writes round-trips exactly, so
@@ -579,6 +584,12 @@ def _chunk_from_row(row: dict[str, Any]) -> Chunk:
     read instead of trusting the stored bytes blindly (the same
     "verifiable, not asserted" spirit ``retrieval/citations.py`` applies to
     citations).
+
+    Args:
+        row: Raw row dictionary returned by LanceDB.
+        metadata: Optional pre-parsed metadata dictionary. When provided,
+            skips a redundant ``json.loads(row["metadata"])`` call while still
+            running full ``Chunk`` metadata validation.
     """
     return Chunk(
         chunk_id=row["chunk_id"],
@@ -587,7 +598,7 @@ def _chunk_from_row(row: dict[str, Any]) -> Chunk:
         content=row["content"],
         start_offset=row["start_offset"],
         end_offset=row["end_offset"],
-        metadata=json.loads(row["metadata"]),
+        metadata=json.loads(row["metadata"]) if metadata is None else metadata,
     )
 
 
@@ -887,15 +898,43 @@ class LanceDBVectorStore:
                 partial(self._search_sync, exhaustive=exhaustive), query_embedding, fetch_limit
             )
 
-        scored: list[tuple[Chunk, float]] = []
-        for row in rows:
-            chunk = _chunk_from_row(row)
-            if not _matches_filter(chunk.metadata, metadata_filter):
-                continue
-            scored.append((chunk, _clamp_score(1.0 - float(row["_distance"]))))
+        return await asyncio.to_thread(
+            self._filter_and_rank_rows_sync, rows, top_k, metadata_filter
+        )
 
-        ranked = _sort_by_score(scored)
-        return ranked[:top_k]
+    @staticmethod
+    def _filter_and_rank_rows_sync(
+        rows: list[dict[str, Any]],
+        top_k: int,
+        metadata_filter: dict[str, Any] | None,
+    ) -> list[tuple[Chunk, float]]:
+        """Blocking filter, score, rank, and top-k ``Chunk`` materialization.
+
+        Run only via ``asyncio.to_thread`` from :meth:`search` after releasing
+        ``self._lock``. Filters raw LanceDB rows before constructing validated
+        :class:`~groundkit.contracts.Chunk` models so discarded rows never pay
+        Pydantic's ``json.dumps``/``copy.deepcopy`` metadata isolation cost and
+        the asyncio event loop stays unblocked.
+        """
+        if top_k <= 0 or not rows:
+            return []
+
+        candidates: list[tuple[dict[str, Any], dict[str, Any] | None, float, str, int]] = []
+        for row in rows:
+            parsed_metadata: dict[str, Any] | None = None
+            if metadata_filter:
+                parsed_metadata = json.loads(row["metadata"])
+                if not _matches_filter(parsed_metadata, metadata_filter):
+                    continue
+            score = _clamp_score(1.0 - float(row["_distance"]))
+            content_hash = hashlib.sha256(str(row["content"]).encode()).hexdigest()
+            candidates.append((row, parsed_metadata, score, content_hash, int(row["chunk_index"])))
+
+        candidates.sort(key=lambda item: (-item[2], item[3], item[4]))
+        return [
+            (_chunk_from_row(row, metadata=parsed_metadata), score)
+            for row, parsed_metadata, score, _, _ in candidates[:top_k]
+        ]
 
     async def delete(self, document_id: str) -> int:
         """Delete all vectors for ``document_id``.
