@@ -283,7 +283,10 @@ async def _fetch_stage_results(
     Returns:
         The stage's results (reranked, when ``reranker`` is given) and the
         latency, in milliseconds, retrieval (plus reranking, if applied)
-        took.
+        took. When ``run_eval`` pre-embeds unique judgment queries into a
+        run-scoped caching embedder before stage scoring, this ``latency_ms``
+        excludes remote query-embedding round-trip time because embedding
+        already ran once per unique query up front.
 
     Raises:
         RerankerNotConfiguredError: The reranker cannot load its model.
@@ -291,6 +294,10 @@ async def _fetch_stage_results(
     """
     fetch_k = rerank_candidates if reranker is not None else top_k
     response = await retriever.search(query, top_k=fetch_k, mode=mode)
+    # Note: when `run_eval` supplies a run-scoped caching embedder pre-warmed
+    # with all unique judgment queries before stage scoring, `latency_ms` here
+    # reflects cached query lookup + retrieval rather than remote embedding
+    # round-trip time (which runs once per unique query before `_score_stages`).
     latency_ms = float(response.metadata["latency_ms"])
     results = list(response.results)
 
