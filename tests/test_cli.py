@@ -2206,3 +2206,454 @@ def test_ingest_markdown_only_directory_without_extras_emits_no_warning(
 
     assert "2 indexed" in capsys.readouterr().out
     assert caplog.records == []
+
+
+# --- grk search --rerank / grk answer --rerank ---
+
+
+class _StubReranker:
+    """Deterministic RerankerProtocol double that reverses candidate order."""
+
+    def __init__(self, model_name: str = "stub/cross-encoder") -> None:
+        self.model_name = model_name
+        self.calls: list[tuple[str, list[str], int]] = []
+
+    async def rerank(
+        self,
+        query: str,
+        results: list[Any],
+        *,
+        top_k: int = 5,
+    ) -> list[Any]:
+        self.calls.append((query, [r.chunk_id for r in results], top_k))
+        reversed_results = list(reversed(results))[:top_k]
+        return [
+            r.model_copy(update={"score": round(0.95 - idx * 0.05, 4)})
+            for idx, r in enumerate(reversed_results)
+        ]
+
+
+class _UnnamedStubReranker:
+    """Minimal RerankerProtocol double without a ``model_name`` attribute."""
+
+    async def rerank(
+        self,
+        query: str,
+        results: list[Any],
+        *,
+        top_k: int = 5,
+    ) -> list[Any]:
+        del query
+        return list(reversed(results))[:top_k]
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+def test_search_and_answer_rerank_flags_default_and_parse(command: str) -> None:
+    parser = _build_parser()
+    defaults = parser.parse_args([command, "hello"])
+    assert defaults.rerank is False
+    assert defaults.rerank_model is None
+
+    parsed = parser.parse_args([command, "hello", "--rerank", "--rerank-model", "custom/model"])
+    assert parsed.rerank is True
+    assert parsed.rerank_model == "custom/model"
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+def test_search_and_answer_rerank_model_without_rerank_fails_closed(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    idx = tmp_path / "never-opened"
+    chat_built = False
+
+    def _fail_if_called(config: ChatConfig) -> ChatProtocol:
+        nonlocal chat_built
+        del config
+        chat_built = True
+        raise AssertionError("build_chat must not be called on invalid flags")
+
+    monkeypatch.setattr("groundkit.cli.build_chat", _fail_if_called)
+
+    assert main([command, "query", "--index-dir", str(idx), "--rerank-model", "custom/m"]) == 1
+    err = capsys.readouterr().err
+    assert "--rerank-model requires --rerank" in err
+    assert not idx.exists()
+    assert not chat_built
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+@pytest.mark.parametrize("bad_top_k", ["0", "-1", str(MAX_TOP_K + 1)])
+def test_search_and_answer_rerank_invalid_top_k_fails_closed(
+    command: str,
+    bad_top_k: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    idx = tmp_path / "never-opened"
+    chat_built = False
+
+    def _fail_if_called(config: ChatConfig) -> ChatProtocol:
+        nonlocal chat_built
+        del config
+        chat_built = True
+        raise AssertionError("build_chat must not be called on invalid --top-k")
+
+    monkeypatch.setattr("groundkit.cli.build_chat", _fail_if_called)
+
+    assert main([command, "query", "--index-dir", str(idx), "--rerank", "--top-k", bad_top_k]) == 1
+    err = capsys.readouterr().err
+    assert f"--top-k must be between 1 and {MAX_TOP_K}" in err
+    assert not idx.exists()
+    assert not chat_built
+
+
+def test_search_rerank_overfetches_max_top_k_reranks_and_stamps_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("alpha alpha alpha retrieval topic", encoding="utf-8")
+    (docs / "b.md").write_text("alpha retrieval topic second doc", encoding="utf-8")
+    (docs / "c.md").write_text("alpha third doc", encoding="utf-8")
+    idx = str(tmp_path / "idx")
+    assert main(["ingest", str(docs), "--index-dir", idx]) == 0
+    capsys.readouterr()
+
+    stub = _StubReranker("custom/cross-encoder")
+    constructed_models: list[str] = []
+
+    def _make_stub(model_name: str = "") -> _StubReranker:
+        constructed_models.append(model_name)
+        stub.model_name = model_name
+        return stub
+
+    monkeypatch.setattr("groundkit._cli_common.CrossEncoderReranker", _make_stub)
+
+    from groundkit.retrieval.search import Retriever
+
+    seen_top_ks: list[int | None] = []
+    real_search = Retriever.search
+
+    async def _spy_search(
+        self: Retriever,
+        query: str,
+        top_k: int | None = None,
+        *,
+        mode: Any = "bm25",
+        metadata_filter: Any = None,
+    ) -> Any:
+        seen_top_ks.append(top_k)
+        return await real_search(
+            self, query, top_k=top_k, mode=mode, metadata_filter=metadata_filter
+        )
+
+    monkeypatch.setattr(Retriever, "search", _spy_search)
+
+    assert (
+        main(
+            [
+                "search",
+                "alpha",
+                "--index-dir",
+                idx,
+                "--top-k",
+                "1",
+                "--rerank",
+                "--rerank-model",
+                "custom/cross-encoder",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert constructed_models == ["custom/cross-encoder"]
+    assert seen_top_ks == [MAX_TOP_K]
+    assert len(stub.calls) == 1
+    rerank_query, candidate_ids, rerank_top_k = stub.calls[0]
+    assert rerank_query == "alpha"
+    assert len(candidate_ids) == 3
+    assert rerank_top_k == 1
+
+    assert payload["total_results"] == 1
+    assert len(payload["results"]) == 1
+    # Stub reversed the candidates, so the last upstream candidate is now first.
+    assert payload["results"][0]["chunk_id"] == candidate_ids[-1]
+    assert payload["metadata"]["reranked"] is True
+    assert payload["metadata"]["rerank_model"] == "custom/cross-encoder"
+    assert payload["metadata"]["rerank_input_depth"] == MAX_TOP_K
+
+
+def test_search_rerank_hybrid_mode_uses_default_top_k_and_default_model(
+    corpus: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from groundkit.config import RetrievalConfig
+    from groundkit.retrieval.rerank import DEFAULT_RERANK_MODEL
+
+    idx = str(tmp_path / "idx")
+    assert (
+        main(
+            [
+                "ingest",
+                str(corpus),
+                "--index-dir",
+                idx,
+                "--dense",
+                "--embed-provider",
+                "inmemory",
+                "--embed-dimensions",
+                "16",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    stub = _StubReranker()
+
+    def _make_stub(model_name: str = DEFAULT_RERANK_MODEL) -> _StubReranker:
+        stub.model_name = model_name
+        return stub
+
+    monkeypatch.setattr("groundkit._cli_common.CrossEncoderReranker", _make_stub)
+
+    assert (
+        main(
+            [
+                "search",
+                "reciprocal rank fusion",
+                "--index-dir",
+                idx,
+                "--mode",
+                "hybrid",
+                "--embed-provider",
+                "inmemory",
+                "--embed-dimensions",
+                "16",
+                "--rerank",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert len(stub.calls) == 1
+    assert stub.calls[0][2] == RetrievalConfig().top_k
+    assert payload["metadata"]["reranked"] is True
+    assert payload["metadata"]["rerank_model"] == DEFAULT_RERANK_MODEL
+    assert payload["metadata"]["rerank_input_depth"] == MAX_TOP_K
+
+
+def test_search_without_rerank_preserves_metadata(
+    corpus: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    idx = str(tmp_path / "idx")
+    main(["ingest", str(corpus), "--index-dir", idx])
+    capsys.readouterr()
+
+    assert main(["search", "gardening", "--index-dir", idx, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "reranked" not in payload["metadata"]
+
+
+def test_wrap_search_with_reranker_class_name_fallback_and_top_k_validation() -> None:
+    from groundkit.cli import _wrap_search_with_reranker
+    from groundkit.contracts import RetrievalResult, SearchResponse
+    from groundkit.errors import RetrievalError
+
+    r1 = RetrievalResult(
+        chunk_id="c1",
+        document_id="d1",
+        content="first",
+        score=0.8,
+        source="a.md",
+        start_offset=0,
+        end_offset=5,
+    )
+    r2 = RetrievalResult(
+        chunk_id="c2",
+        document_id="d2",
+        content="second",
+        score=0.4,
+        source="b.md",
+        start_offset=0,
+        end_offset=6,
+    )
+
+    async def _fake_search(
+        query: str,
+        top_k: int | None = None,
+        *,
+        mode: Any = "bm25",
+        metadata_filter: Any = None,
+    ) -> SearchResponse:
+        del mode, metadata_filter
+        assert top_k == MAX_TOP_K
+        return SearchResponse(query=query, results=[r1, r2], total_results=2, metadata={})
+
+    wrapped = _wrap_search_with_reranker(_fake_search, _UnnamedStubReranker())
+    response = asyncio.run(wrapped("q", top_k=1))
+    assert [r.chunk_id for r in response.results] == ["c2"]
+    assert response.metadata["reranked"] is True
+    assert response.metadata["rerank_model"] == "_UnnamedStubReranker"
+    assert response.metadata["rerank_input_depth"] == MAX_TOP_K
+
+    with pytest.raises(RetrievalError, match="top_k must be between"):
+        asyncio.run(wrapped("q", top_k=0))
+
+
+def test_answer_rerank_composes_with_rewrite_filter_and_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "first.md").write_text("alpha alpha alpha first passage", encoding="utf-8")
+    (docs / "second.md").write_text("alpha second passage", encoding="utf-8")
+    (docs / "ignored.txt").write_text("alpha txt passage", encoding="utf-8")
+    idx = str(tmp_path / "idx")
+    assert main(["ingest", str(docs), "--index-dir", idx]) == 0
+    capsys.readouterr()
+
+    stub = _StubReranker("stub/answer-reranker")
+    monkeypatch.setattr(
+        "groundkit._cli_common.CrossEncoderReranker",
+        lambda _model_name="": stub,
+    )
+
+    from groundkit.retrieval.search import Retriever
+
+    search_calls: list[tuple[str, int | None, Any]] = []
+    real_search = Retriever.search
+
+    async def _spy_search(
+        self: Retriever,
+        query: str,
+        top_k: int | None = None,
+        *,
+        mode: Any = "bm25",
+        metadata_filter: Any = None,
+    ) -> Any:
+        search_calls.append((query, top_k, metadata_filter))
+        return await real_search(
+            self, query, top_k=top_k, mode=mode, metadata_filter=metadata_filter
+        )
+
+    monkeypatch.setattr(Retriever, "search", _spy_search)
+
+    class _MultiStepChat:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+            self._responses = [
+                "alpha",  # QueryRewriter
+                "[1] The reranked passage answers the question.",  # Synthesizer
+                (
+                    '{"faithful": true, "unsupported_claims": [], '
+                    '"reasoning": "Supported by passage."}'
+                ),  # FaithfulnessJudge
+            ]
+
+        @property
+        def provider(self) -> str:
+            return "test-scripted"
+
+        @property
+        def model_name(self) -> str:
+            return "multi-step-v1"
+
+        async def complete(self, prompt: str, *, system: str | None = None) -> str:
+            del system
+            self.prompts.append(prompt)
+            return self._responses.pop(0)
+
+    chat_double = _MultiStepChat()
+    monkeypatch.setattr("groundkit.cli.build_chat", lambda _config: chat_double)
+
+    assert (
+        main(
+            [
+                "answer",
+                "original question",
+                "--index-dir",
+                idx,
+                "--top-k",
+                "1",
+                "--rerank",
+                "--rewrite",
+                "--judge",
+                "--filter",
+                "file_extension=.md",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert search_calls == [("alpha", MAX_TOP_K, {"file_extension": ".md"})]
+    assert len(stub.calls) == 1
+    assert stub.calls[0][0] == "alpha"
+    assert stub.calls[0][2] == 1
+    assert len(stub.calls[0][1]) == 2  # ignored.txt filtered out
+
+    assert payload["query"] == "original question"
+    assert payload["rewritten_query"] == "alpha"
+    assert len(payload["results"]) == 1
+    # Stub reversed the two .md results, so second.md (ranked 2nd by BM25) won.
+    assert payload["results"][0]["source"].endswith("second.md")
+    assert len(payload["citations"]) == 1
+    assert payload["citations"][0]["source"].endswith("second.md")
+    assert payload["verdict"] is not None
+    assert payload["verdict"]["faithful"] is True
+    # Synthesizer and judge both saw the reranked passage, not first.md.
+    assert "second passage" in chat_double.prompts[1]
+    assert "first passage" not in chat_double.prompts[1]
+    assert "second passage" in chat_double.prompts[2]
+    assert "first passage" not in chat_double.prompts[2]
+
+
+@pytest.mark.parametrize("command", ["search", "answer"])
+def test_search_and_answer_rerank_missing_extra_fails_closed(
+    command: str,
+    corpus: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from groundkit.errors import RerankerNotConfiguredError
+
+    idx = str(tmp_path / "idx")
+    assert main(["ingest", str(corpus), "--index-dir", idx]) == 0
+    capsys.readouterr()
+
+    def _missing_extra() -> Any:
+        raise RerankerNotConfiguredError(
+            "CrossEncoderReranker requires the optional 'rerank' extra: "
+            "install with `pip install groundkit[rerank]`."
+        )
+
+    monkeypatch.setattr("groundkit.retrieval.rerank._import_cross_encoder", _missing_extra)
+    if command == "answer":
+        monkeypatch.setattr(
+            "groundkit.cli.build_chat",
+            lambda _config: _CliScriptedChat("[1] Should never run."),
+        )
+
+    assert main([command, "reciprocal rank fusion", "--index-dir", idx, "--rerank"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "groundkit[rerank]" in captured.err

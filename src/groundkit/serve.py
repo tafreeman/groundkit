@@ -19,12 +19,17 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from groundkit._cli_common import dense_store_path, embed_flags_supplied, resolve_embedding_args
+from groundkit._cli_common import (
+    build_reranker_from_args,
+    dense_store_path,
+    embed_flags_supplied,
+    resolve_embedding_args,
+    validate_rerank_args,
+)
 from groundkit.config import RetrievalConfig
 from groundkit.errors import ConfigurationError
 from groundkit.index.dense import LanceDBVectorStore
 from groundkit.providers.embeddings import build_embedder
-from groundkit.retrieval.rerank import DEFAULT_RERANK_MODEL, CrossEncoderReranker
 from groundkit.retrieval.search import MAX_TOP_K
 from groundkit.runtime import CollectionRegistry
 from groundkit.service.binding import (
@@ -101,15 +106,14 @@ def _build_service_context(
             ``--embed-*`` flag (see below); an out-of-range ``--top-k``; a
             missing ``--index-dir``; or a missing ``--base-dir``.
     """
-    if not args.rerank and args.rerank_model is not None:
-        # The same fail-closed rule `grk eval` applies: a flag configuring a
-        # path this process will not take is a mistake to name, not one to
-        # ignore. Silently accepting it lets an operator believe requests are
-        # being reranked by a model this server never loaded.
-        raise ConfigurationError(
-            "--rerank-model requires --rerank; without --rerank this server holds no "
-            "reranker for it to configure"
-        )
+    # The same fail-closed rule `grk eval` applies: a flag configuring a
+    # path this process will not take is a mistake to name, not one to
+    # ignore. Silently accepting it lets an operator believe requests are
+    # being reranked by a model this server never loaded.
+    validate_rerank_args(
+        args,
+        reason="without --rerank this server holds no reranker for it to configure",
+    )
 
     if not args.dense and embed_flags_supplied(args):
         # The same fail-closed rule `grk ingest` and `grk search` apply: a flag
@@ -151,8 +155,9 @@ def _build_service_context(
     # asking for rerank=true fails with RerankerNotConfiguredError instead of
     # being served an unreranked list that would look identical to a reranked
     # one.
-    reranker = (
-        CrossEncoderReranker(args.rerank_model or DEFAULT_RERANK_MODEL) if args.rerank else None
+    reranker = build_reranker_from_args(
+        args,
+        reason="without --rerank this server holds no reranker for it to configure",
     )
 
     # The registry's factory takes the COLLECTION NAME, unlike a single
