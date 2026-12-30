@@ -460,6 +460,34 @@ def test_delete_collection_removes_all_artifacts_and_preserves_siblings(tmp_path
     assert (snapshots.snapshot_dir_for(idx_dir, "sibling") / "doc1").exists()
 
 
+def test_delete_collection_can_be_retried_after_a_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    idx_dir = tmp_path / "idx"
+
+    async def seed() -> None:
+        store = await SQLiteMetadataStore.open(idx_dir, "target")
+        await store.close()
+
+    asyncio.run(seed())
+    snap_dir = snapshots.snapshot_dir_for(idx_dir, "target")
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "doc1").write_text("snapshot", encoding="utf-8")
+
+    def refuse(path: Path) -> None:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    with monkeypatch.context() as mp:
+        mp.setattr("groundkit.indexer.shutil.rmtree", refuse)
+        with pytest.raises(StorageError, match="Permission denied"):
+            delete_collection(idx_dir, "target")
+    assert (idx_dir / "target.sqlite3").exists()
+
+    report = delete_collection(idx_dir, "target")
+    assert set(report.removed_artifacts) >= {"target.snapshots", "target.sqlite3"}
+    assert list(idx_dir.iterdir()) == []
+
+
 def test_delete_collection_fails_closed_on_missing_or_traversal_or_symlink(
     tmp_path: Path,
 ) -> None:

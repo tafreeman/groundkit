@@ -1492,9 +1492,13 @@ def delete_collection(index_dir: Path, collection: str) -> CollectionDeleteRepor
     path inside ``index_dir`` via :func:`~groundkit.utils.path_safety.is_within_base`,
     and removes:
 
-    - ``<collection>.sqlite3`` and SQLite ``-wal``/``-shm`` sidecars
     - ``<collection>.lance`` (when present)
     - ``<collection>.snapshots/`` (when present)
+    - SQLite ``-wal``/``-shm`` sidecars and ``<collection>.sqlite3``
+
+    The database file goes last. It is what makes the collection exist, so a
+    removal that fails part-way leaves something the caller can delete again,
+    rather than vectors and fetched page text that no command can reach.
 
     Args:
         index_dir: Directory containing persisted collection stores.
@@ -1514,9 +1518,9 @@ def delete_collection(index_dir: Path, collection: str) -> CollectionDeleteRepor
         raise ConfigurationError(f"collection {collection!r} does not exist in {index_dir}.")
 
     file_targets = (
-        index_dir / f"{collection}.sqlite3",
         index_dir / f"{collection}.sqlite3-wal",
         index_dir / f"{collection}.sqlite3-shm",
+        index_dir / f"{collection}.sqlite3",
     )
     dir_targets = (
         index_dir / f"{collection}.lance",
@@ -1532,21 +1536,22 @@ def delete_collection(index_dir: Path, collection: str) -> CollectionDeleteRepor
             raise ConfigurationError(
                 f"Refusing to remove path outside index directory {index_dir}: {target}"
             )
+    for dir_target in dir_targets:
+        if dir_target.exists() and not dir_target.is_dir():
+            raise StorageError(
+                f"expected directory for collection artifact {dir_target.name} in {index_dir}"
+            )
 
     removed: list[str] = []
     try:
-        for file_target in file_targets:
-            if file_target.exists():
-                file_target.unlink()
-                removed.append(file_target.name)
         for dir_target in dir_targets:
             if dir_target.is_dir():
                 shutil.rmtree(dir_target)
                 removed.append(dir_target.name)
-            elif dir_target.exists():
-                raise StorageError(
-                    f"expected directory for collection artifact {dir_target.name} in {index_dir}"
-                )
+        for file_target in file_targets:
+            if file_target.exists():
+                file_target.unlink()
+                removed.append(file_target.name)
     except OSError as exc:
         raise StorageError(
             f"failed to delete collection {collection!r} in {index_dir}: {exc.strerror or exc}"
