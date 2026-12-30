@@ -350,6 +350,30 @@ class TestRetrieveSpan:
         assert span.attributes["error.type"] == "RetrievalError"
         _assert_no_leak(fake_tracer, _SENTINEL_QUERY)
 
+    def test_search_span_never_attaches_metadata_filter_keys_or_values(
+        self, tmp_path: Path, fake_tracer: _FakeTracer
+    ) -> None:
+        """Raw metadata_filter keys and values must never reach any span attribute."""
+        sentinel_key = "secret_filter_key_8a1b"
+        sentinel_val = "secret-filter-value-7e2d"
+
+        async def run() -> None:
+            store = await _populated_store(tmp_path)
+            try:
+                retriever = await Retriever.open(store)
+                await retriever.search(
+                    "retrieval documents",
+                    metadata_filter={sentinel_key: sentinel_val},
+                )
+            finally:
+                await store.close()
+
+        asyncio.run(run())
+        [span] = fake_tracer.spans
+        assert span.name == "groundkit.retrieve.search"
+        _assert_no_leak(fake_tracer, sentinel_key)
+        _assert_no_leak(fake_tracer, sentinel_val)
+
 
 # ── Synthesize: groundkit.synthesize.synthesize ─────────────────────────────
 

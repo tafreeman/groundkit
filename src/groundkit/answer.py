@@ -99,7 +99,7 @@ retrieved chunk text.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict
 
@@ -138,6 +138,7 @@ class SearchCallable(Protocol):
         top_k: int | None = None,
         *,
         mode: SearchMode = "bm25",
+        metadata_filter: dict[str, Any] | None = None,
     ) -> SearchResponse: ...
 
 
@@ -232,6 +233,7 @@ class AnswerPipeline:
         *,
         top_k: int | None = None,
         mode: SearchMode = "bm25",
+        metadata_filter: dict[str, Any] | None = None,
     ) -> AnswerReport:
         """Compose one answer for ``query``.
 
@@ -241,6 +243,8 @@ class AnswerPipeline:
             top_k: Result cap forwarded to ``search`` unchanged; ``None``
                 defers to whatever default ``search`` itself applies.
             mode: Search mode forwarded to ``search`` unchanged.
+            metadata_filter: Optional equality filter forwarded to ``search``
+                unchanged.
 
         Returns:
             The composed :class:`AnswerReport`.
@@ -272,7 +276,12 @@ class AnswerPipeline:
             rewritten_query = await self._rewriter.rewrite(query)
             search_query = rewritten_query
 
-        response = await self._search(search_query, top_k=top_k, mode=mode)
+        response = await self._search(
+            search_query,
+            top_k=top_k,
+            mode=mode,
+            metadata_filter=metadata_filter,
+        )
 
         synthesized = await self._synthesizer.synthesize(query, response.results)
 

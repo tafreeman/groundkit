@@ -98,7 +98,12 @@ class _AnswerFakeRetriever:
         self.calls: list[tuple[str, int | None, str]] = []
 
     async def search(
-        self, query: str, top_k: int | None = None, *, mode: SearchMode = "bm25"
+        self,
+        query: str,
+        top_k: int | None = None,
+        *,
+        mode: SearchMode = "bm25",
+        metadata_filter: dict[str, object] | None = None,
     ) -> SearchResponse:
         self.calls.append((query, top_k, mode))
         if self._error is not None:
@@ -108,7 +113,11 @@ class _AnswerFakeRetriever:
 
 
 async def _direct_search_fn(
-    query: str, top_k: int | None = None, *, mode: SearchMode = "bm25"
+    query: str,
+    top_k: int | None = None,
+    *,
+    mode: SearchMode = "bm25",
+    metadata_filter: dict[str, object] | None = None,
 ) -> SearchResponse:
     """A plain ``async def`` function satisfying ``SearchCallable`` directly —
     the "callable" half of "a Retriever-like search callable or instance",
@@ -120,7 +129,7 @@ async def _direct_search_fn(
         query=query,
         results=[_result()],
         total_results=1,
-        metadata={"top_k": top_k, "mode": mode},
+        metadata={"top_k": top_k, "mode": mode, "metadata_filter": metadata_filter},
     )
 
 

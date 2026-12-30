@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from groundkit.errors import EmbeddingError, IngestionError, StorageError
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
 from groundkit.index.metadata import SQLiteMetadataStore
 from groundkit.index.protocols import BatchMetadataStoreProtocol, BatchVectorStoreProtocol
-from groundkit.indexer import Indexer
+from groundkit.indexer import Indexer, _PreparedDocument
 from groundkit.ingestion.loaders import FileLoader
 from groundkit.providers.embeddings import InMemoryEmbedder, OllamaEmbedder
 from metadata_store_doubles import DelegatingMetadataStore, RefusingMetadataStore
@@ -943,5 +944,343 @@ def test_prune_emptied_source_uses_keyed_get_document_id_not_full_scan(tmp_path:
             assert await raw_store.get_document_id(url) is None
         finally:
             await raw_store.close()
+
+    asyncio.run(run())
+
+
+def test_persist_batch_uses_single_get_document_ids_call_and_zero_get_document_id_calls(
+    tmp_path: Path,
+) -> None:
+    """Batch-capable stores resolve prior IDs with one get_document_ids call per micro-batch."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(20):
+        (docs / f"doc_{i:02d}.md").write_text(f"Initial body {i}.", encoding="utf-8")
+
+    class _CountingBatchStore(DelegatingMetadataStore):
+        def __init__(self, inner: SQLiteMetadataStore) -> None:
+            super().__init__(inner)
+            self.get_document_id_calls: list[str] = []
+            self.get_document_ids_calls: list[list[str]] = []
+
+        async def get_document_id(self, source: str) -> str | None:
+            self.get_document_id_calls.append(source)
+            return await super().get_document_id(source)
+
+        async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
+            batch = list(sources)
+            self.get_document_ids_calls.append(batch)
+            return await super().get_document_ids(batch)
+
+    async def run() -> None:
+        # 1. Dense-enabled path: 1 micro-batch -> 1 get_document_ids, 0 get_document_id.
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx_dense", "default")
+        store = _CountingBatchStore(raw_store)
+        vstore = InMemoryVectorStore()
+        try:
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=InMemoryEmbedder(dimensions=8),
+                vector_store=vstore,
+                max_batch_documents=64,
+            )
+            first = await indexer.index_directory(str(docs))
+            assert first.documents_indexed == 20
+            assert len(store.get_document_ids_calls) == 1
+            assert len(store.get_document_ids_calls[0]) == 20
+            assert store.get_document_id_calls == []
+
+            # Edit 5 files -> second wave triggers 1 more get_document_ids for those 5 only.
+            for i in range(5):
+                (docs / f"doc_{i:02d}.md").write_text(f"Updated body {i}.", encoding="utf-8")
+            second = await indexer.index_directory(str(docs))
+            assert second.documents_indexed == 5
+            assert second.documents_skipped == 15
+            assert second.vectors_deleted == 5
+            assert len(store.get_document_ids_calls) == 2
+            assert len(store.get_document_ids_calls[1]) == 5
+            assert store.get_document_id_calls == []
+        finally:
+            await raw_store.close()
+
+        # 2. Snapshot-only path (no dense): still uses 1 get_document_ids, 0 get_document_id.
+        snap_dir = tmp_path / "snapshots"
+        snap_dir.mkdir()
+        raw_snap = await SQLiteMetadataStore.open(tmp_path / "idx_snap", "default")
+        snap_store = _CountingBatchStore(raw_snap)
+        try:
+            snap_indexer = Indexer(
+                snap_store,
+                FileLoader(allowed_base_dir=docs),
+                snapshot_dir=snap_dir,
+                max_batch_documents=64,
+            )
+            await snap_indexer.index_directory(str(docs))
+            assert len(snap_store.get_document_ids_calls) == 1
+            assert snap_store.get_document_id_calls == []
+
+            old_id = await raw_snap.get_document_id(str((docs / "doc_00.md").resolve()))
+            assert old_id is not None
+            old_snap = snapshots.snapshot_path_for(snap_dir, old_id)
+            old_snap.write_text("prior snapshot", encoding="utf-8")
+
+            (docs / "doc_00.md").write_text("Third body 0.", encoding="utf-8")
+            await snap_indexer.index_directory(str(docs))
+            assert len(snap_store.get_document_ids_calls) == 2
+            assert snap_store.get_document_id_calls == []
+            assert not old_snap.exists()
+        finally:
+            await raw_snap.close()
+
+    asyncio.run(run())
+
+
+def test_persist_batch_duplicate_source_chains_old_ids_on_batch_store(tmp_path: Path) -> None:
+    """Duplicate sources in one _persist_batch call chain old_ids through seen_source_doc_id."""
+
+    class _CountingBatchStore(DelegatingMetadataStore):
+        def __init__(self, inner: SQLiteMetadataStore) -> None:
+            super().__init__(inner)
+            self.get_document_id_calls: list[str] = []
+            self.get_document_ids_calls: list[list[str]] = []
+
+        async def get_document_id(self, source: str) -> str | None:
+            self.get_document_id_calls.append(source)
+            return await super().get_document_id(source)
+
+        async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
+            batch = list(sources)
+            self.get_document_ids_calls.append(batch)
+            return await super().get_document_ids(batch)
+
+    async def run() -> None:
+        raw_store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        store = _CountingBatchStore(raw_store)
+        vstore = InMemoryVectorStore()
+        embedder = InMemoryEmbedder(dimensions=8)
+        try:
+            # Seed initial version doc-0 in both SQLite and vector store.
+            chunk0 = Chunk(
+                chunk_id="c-0",
+                document_id="doc-0",
+                content="version zero",
+                chunk_index=0,
+                start_offset=0,
+                end_offset=12,
+            )
+            await raw_store.replace_document("dup.md", "doc-0", "h-0", [chunk0])
+            emb0 = await embedder.embed([chunk0.content])
+            await vstore.add([chunk0], emb0)
+
+            indexer = Indexer(
+                store,
+                FileLoader(allowed_base_dir=tmp_path),
+                embedder=embedder,
+                vector_store=vstore,
+            )
+            item1 = _PreparedDocument(
+                doc=Document(document_id="doc-1", source="dup.md", content="version one"),
+                doc_hash="h-1",
+                chunks=[
+                    Chunk(
+                        chunk_id="c-1",
+                        document_id="doc-1",
+                        content="version one",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=11,
+                    )
+                ],
+            )
+            item2 = _PreparedDocument(
+                doc=Document(document_id="doc-2", source="dup.md", content="version two"),
+                doc_hash="h-2",
+                chunks=[
+                    Chunk(
+                        chunk_id="c-2",
+                        document_id="doc-2",
+                        content="version two",
+                        chunk_index=0,
+                        start_offset=0,
+                        end_offset=11,
+                    )
+                ],
+            )
+            written, deleted = await indexer._persist_batch([item1, item2])
+            assert written == 2
+            # Both prior doc-0 and intra-batch colliding doc-1 must be deleted.
+            assert deleted == 1
+            assert len(store.get_document_ids_calls) == 1
+            assert store.get_document_id_calls == []
+            assert await raw_store.get_document_id("dup.md") == "doc-2"
+        finally:
+            await raw_store.close()
+
+    asyncio.run(run())
+
+
+def test_persist_batch_fallback_parity_on_minimal_store(tmp_path: Path) -> None:
+    """Minimal non-batch stores fall back to get_document_id with exact parity."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(6):
+        (docs / f"doc_{i}.md").write_text(f"Initial {i}.", encoding="utf-8")
+
+    class _MinimalCountingStore(RefusingMetadataStore):
+        def __init__(self) -> None:
+            self._docs: dict[str, tuple[str, str]] = {}
+            self._chunks: dict[str, list[Chunk]] = {}
+            self._manifest: Any = None
+            self.get_document_id_calls: list[str] = []
+
+        async def get_document_hash(self, source: str) -> str | None:
+            entry = self._docs.get(source)
+            return entry[1] if entry is not None else None
+
+        async def get_document_id(self, source: str) -> str | None:
+            self.get_document_id_calls.append(source)
+            entry = self._docs.get(source)
+            return entry[0] if entry is not None else None
+
+        async def get_document_sources(self) -> dict[str, str]:
+            return {doc_id: src for src, (doc_id, _) in self._docs.items()}
+
+        async def replace_document(
+            self,
+            source: str,
+            document_id: str,
+            content_hash: str,
+            chunks: list[Chunk],
+            *,
+            source_class: SourceClass = "text",
+            extractor: str | None = None,
+        ) -> None:
+            old = self._docs.get(source)
+            if old is not None:
+                self._chunks.pop(old[0], None)
+            self._docs[source] = (document_id, content_hash)
+            self._chunks[document_id] = list(chunks)
+
+        async def verify_manifest(self, identity: Any) -> Any:
+            return self._manifest
+
+        async def write_manifest(self, identity: Any) -> None:
+            self._manifest = identity
+
+        async def get_manifest(self) -> Any:
+            return self._manifest
+
+    async def run() -> None:
+        minimal_store = _MinimalCountingStore()
+        assert not isinstance(minimal_store, BatchMetadataStoreProtocol)
+        minimal_vstore = InMemoryVectorStore()
+
+        batch_store = await SQLiteMetadataStore.open(tmp_path / "idx_batch", "default")
+        assert isinstance(batch_store, BatchMetadataStoreProtocol)
+        batch_vstore = InMemoryVectorStore()
+
+        try:
+            embedder = InMemoryEmbedder(dimensions=8)
+            minimal_indexer = Indexer(
+                minimal_store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=embedder,
+                vector_store=minimal_vstore,
+            )
+            batch_indexer = Indexer(
+                batch_store,
+                FileLoader(allowed_base_dir=docs),
+                embedder=embedder,
+                vector_store=batch_vstore,
+            )
+
+            r1_min = await minimal_indexer.index_directory(str(docs))
+            r1_bat = await batch_indexer.index_directory(str(docs))
+            assert r1_min.documents_indexed == r1_bat.documents_indexed == 6
+            assert r1_min.vectors_written == r1_bat.vectors_written
+            assert r1_min.vectors_deleted == r1_bat.vectors_deleted == 0
+            assert len(minimal_store.get_document_id_calls) == 6
+
+            (docs / "doc_1.md").write_text("Edited 1.", encoding="utf-8")
+            (docs / "doc_4.md").write_text("Edited 4.", encoding="utf-8")
+            minimal_store.get_document_id_calls.clear()
+
+            r2_min = await minimal_indexer.index_directory(str(docs))
+            r2_bat = await batch_indexer.index_directory(str(docs))
+            assert r2_min.documents_indexed == r2_bat.documents_indexed == 2
+            assert r2_min.documents_skipped == r2_bat.documents_skipped == 4
+            assert r2_min.vectors_deleted == r2_bat.vectors_deleted == 2
+            assert len(minimal_store.get_document_id_calls) == 2
+            min_sources = await minimal_store.get_document_sources()
+            bat_sources = await batch_store.get_document_sources()
+            assert len(min_sources) == len(bat_sources) == 6
+            assert set(min_sources.values()) == set(bat_sources.values())
+        finally:
+            await batch_store.close()
+
+    asyncio.run(run())
+
+
+def test_benchmark_batched_get_document_ids_beats_per_item_lookups_on_64_file_wave(
+    tmp_path: Path,
+) -> None:
+    """64-file wave resolves prior document IDs faster and with 1 _run call via get_document_ids."""
+    wave_size = 64
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(wave_size):
+        (docs / f"doc_{i:02d}.md").write_text(f"Wave document {i}.", encoding="utf-8")
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path / "idx", "default")
+        try:
+            indexer = Indexer(store, FileLoader(allowed_base_dir=docs))
+            report = await indexer.index_directory(str(docs))
+            assert report.documents_indexed == wave_size
+
+            sources = [str((docs / f"doc_{i:02d}.md").resolve()) for i in range(wave_size)]
+
+            run_calls = 0
+            orig_run = store._run
+
+            async def _counting_run(fn: Any) -> Any:
+                nonlocal run_calls
+                run_calls += 1
+                return await orig_run(fn)
+
+            store._run = _counting_run  # type: ignore[method-assign]
+            try:
+                # Warm up once, then compare 5 waves of 64 lookups each.
+                iterations = 5
+                run_calls = 0
+                t0 = time.perf_counter()
+                seq_map: dict[str, str] = {}
+                for _ in range(iterations):
+                    seq_map = {}
+                    for src in sources:
+                        doc_id = await store.get_document_id(src)
+                        if doc_id is not None:
+                            seq_map[src] = doc_id
+                t_seq = time.perf_counter() - t0
+                seq_runs = run_calls
+
+                run_calls = 0
+                t0 = time.perf_counter()
+                bat_map: dict[str, str] = {}
+                for _ in range(iterations):
+                    bat_map = await store.get_document_ids(sources)
+                t_bat = time.perf_counter() - t0
+                bat_runs = run_calls
+            finally:
+                store._run = orig_run  # type: ignore[method-assign]
+
+            assert bat_map == seq_map
+            assert len(bat_map) == wave_size
+            assert seq_runs == wave_size * iterations
+            assert bat_runs == iterations
+            assert t_bat < t_seq
+        finally:
+            await store.close()
 
     asyncio.run(run())

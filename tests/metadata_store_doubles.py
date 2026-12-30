@@ -213,6 +213,9 @@ class DelegatingMetadataStore:
     async def get_document_id(self, source: str) -> str | None:
         return await self._inner.get_document_id(source)
 
+    async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
+        return await self._inner.get_document_ids(sources)
+
     async def get_document_sources(self) -> dict[str, str]:
         return await self._inner.get_document_sources()
 

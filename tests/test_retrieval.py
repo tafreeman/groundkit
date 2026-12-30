@@ -1304,10 +1304,14 @@ def test_bm25_scoring_does_not_run_on_the_event_loop(
     original = BM25Index.search
 
     def _recording_search(
-        self: BM25Index, query: str, *, top_k: int = 5
+        self: BM25Index,
+        query: str,
+        *,
+        top_k: int = 5,
+        metadata_filter: dict[str, object] | None = None,
     ) -> list[tuple[Chunk, float]]:
         scoring_threads.append(threading.get_ident())
-        return original(self, query, top_k=top_k)
+        return original(self, query, top_k=top_k, metadata_filter=metadata_filter)
 
     monkeypatch.setattr(BM25Index, "search", _recording_search)
 

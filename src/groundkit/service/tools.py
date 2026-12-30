@@ -258,7 +258,12 @@ async def handle_search(ctx: ServiceContext, request: SearchRequest) -> SearchRe
     # bounding the search alone would leave the more expensive half unbounded.
     async with ctx.scan_limiter, ctx.registry.acquire(request.collection) as runtime:
         acquired = await runtime.acquire()
-        response = await acquired.retriever.search(request.query, top_k=fetch_k, mode=request.mode)
+        response = await acquired.retriever.search(
+            request.query,
+            top_k=fetch_k,
+            mode=request.mode,
+            metadata_filter=request.metadata_filter,
+        )
 
     if reranker is None:
         return response.model_copy(update={"metadata": {**response.metadata, "reranked": False}})

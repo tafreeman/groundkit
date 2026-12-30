@@ -665,6 +665,7 @@ class _ParkedRetriever:
         top_k: int | None = None,
         *,
         mode: str = "bm25",
+        metadata_filter: dict[str, object] | None = None,
     ) -> SearchResponse:
         _SCAN_STATE["in_flight"] += 1
         _SCAN_STATE["peak"] = max(_SCAN_STATE["peak"], _SCAN_STATE["in_flight"])
