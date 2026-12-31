@@ -11,24 +11,12 @@ field operators (``$eq``, ``$ne``, ``$gt``, ``$gte``, ``$lt``, ``$lte``,
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Any
 
-#: Logical combinators accepted at filter-expression level.
-LOGICAL_OPERATORS: Final[frozenset[str]] = frozenset({"$and", "$or"})
-
-#: Equality and negation field operators.
-EQUALITY_OPERATORS: Final[frozenset[str]] = frozenset({"$eq", "$ne"})
-
-#: Ordered comparison field operators.
-ORDERED_OPERATORS: Final[frozenset[str]] = frozenset({"$gt", "$gte", "$lt", "$lte"})
-
-#: Set-membership field operators.
-SET_OPERATORS: Final[frozenset[str]] = frozenset({"$in", "$nin"})
-
-#: All supported field-level operators.
-FIELD_OPERATORS: Final[frozenset[str]] = EQUALITY_OPERATORS | ORDERED_OPERATORS | SET_OPERATORS
+from groundkit.utils.metadata import ORDERED_OPERATORS
 
 
 def _is_number(value: Any) -> bool:
@@ -43,6 +31,22 @@ def _strict_equal(actual: Any, expected: Any) -> bool:
     if _is_number(actual) and _is_number(expected):
         return bool(actual == expected)
     return type(actual) is type(expected) and bool(actual == expected)
+
+
+def _matches_flat_value(stored: Any, wanted: Any) -> bool:
+    """True if a stored value equals the one in a flat ``{"key": value}`` filter.
+
+    A ``--filter`` value is always text, while frontmatter stores ``year: 2026``
+    as a number and ``draft: true`` as a boolean. Text therefore also matches a
+    stored number or boolean that is written the same way. ``$eq`` stays strict.
+    """
+    if _strict_equal(stored, wanted):
+        return True
+    return (
+        isinstance(wanted, str)
+        and isinstance(stored, bool | int | float)
+        and json.dumps(stored) == wanted
+    )
 
 
 def _compare_ordered(actual: Any, expected: Any, op: str) -> bool:
@@ -124,7 +128,7 @@ def _eval_expression(metadata: Mapping[str, Any], expr: Mapping[str, Any]) -> bo
                 if not isinstance(op, str) or not _match_operator(metadata, key, op, target):
                     return False
         else:
-            if key not in metadata or not _strict_equal(metadata[key], value):
+            if key not in metadata or not _matches_flat_value(metadata[key], value):
                 return False
     return True
 
@@ -138,7 +142,8 @@ def matches_filter(
     The single filtering rule shared by lexical and vector indices:
 
     - ``None`` or ``{}`` matches everything (no-op).
-    - Flat ``{"key": scalar}`` entries are shorthand for ``{"key": {"$eq": scalar}}``.
+    - Flat ``{"key": scalar}`` entries mean ``{"key": {"$eq": scalar}}``, except
+      that text also matches a number or boolean written the same way.
     - Multiple keys in one mapping combine with logical AND.
     - Supported field operators: ``$eq``, ``$ne``, ``$gt``, ``$gte``, ``$lt``,
       ``$lte``, ``$in``, ``$nin``.

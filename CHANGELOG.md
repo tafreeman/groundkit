@@ -17,6 +17,16 @@ it scored.
   `html` extras are installed. If you already have an extra installed, the next
   ingest of a folder picks up files of that type which earlier runs ignored.
   Without the extra, a folder ingest skips them and logs a warning.
+- `grk ingest --meta KEY=VALUE` tags every chunk it writes, and `--frontmatter` reads
+  tags from the `---` block of Markdown files. Search on them with `--filter`.
+  Frontmatter values have to be plain text, numbers or true/false. A file with a list
+  or a nested block fails with an error that names the line. In Python, the local
+  loaders take `extra_metadata` and a `file_metadata` callback.
+- Metadata filters take operators: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`,
+  `$in`, `$nin`, `$and` and `$or`, with the same syntax as Chroma. Send one as
+  `metadata_filter` over REST or MCP, or pass `--filter-json` to `grk search` and
+  `grk answer`. `true` no longer matches a stored `1`. In Python, a mapping as a
+  filter value now reads as operators, not as a value to compare.
 - `grk collections` lists the collections in an index folder. `grk status` shows one
   collection's counts and embedding model, and `--documents` lists the document ids
   that `grk delete --document-id` takes.

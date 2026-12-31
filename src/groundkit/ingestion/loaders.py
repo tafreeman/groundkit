@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from groundkit.contracts import Document, SourceClass
 from groundkit.errors import ConfigurationError, IngestionError
 from groundkit.extraction import ExtractorProtocol, html_extractor, pdf_extractor
+from groundkit.ingestion.frontmatter import FRONTMATTER_EXTENSIONS, parse_frontmatter
 from groundkit.ingestion.protocols import LoaderProtocol
+from groundkit.utils.metadata import MetadataFilterValue, validate_custom_metadata
 from groundkit.utils.path_safety import ensure_within_base
+
+#: Callback computing per-file custom metadata from a resolved file :class:`Path`.
+FileMetadataCallback = Callable[[Path], Mapping[str, MetadataFilterValue]]
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +60,26 @@ class _LocalFileLoaderBase:
         allowed_base_dir: Path | None = None,
         extensions: tuple[str, ...],
         max_bytes: int = DEFAULT_MAX_BYTES,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+        file_metadata: FileMetadataCallback | None = None,
     ) -> None:
         self._base_dir = (allowed_base_dir or _DEFAULT_BASE_DIR).resolve()
         self._extensions = tuple(ext.lower() for ext in extensions)
         self._max_bytes = max_bytes
+        if extra_metadata is not None:
+            try:
+                self._extra_metadata: dict[str, MetadataFilterValue] = validate_custom_metadata(
+                    extra_metadata, context="extra_metadata"
+                )
+            except ValueError as exc:
+                raise ConfigurationError(str(exc)) from exc
+        else:
+            self._extra_metadata = {}
+        if file_metadata is not None and not callable(file_metadata):
+            raise ConfigurationError(
+                f"file_metadata must be callable, got {type(file_metadata).__name__}"
+            )
+        self._file_metadata = file_metadata
 
     @property
     def supported_extensions(self) -> list[str]:
@@ -110,24 +131,51 @@ class _LocalFileLoaderBase:
                 f"File exceeds max size ({size} > {self._max_bytes} bytes): {path}"
             )
 
-    @staticmethod
     def _build_document(
+        self,
         path: Path,
         content: str,
         *,
         source_class: SourceClass = "text",
         extractor: str | None = None,
+        frontmatter: Mapping[str, MetadataFilterValue] | None = None,
     ) -> Document:
-        """Construct a :class:`Document` with standard local-file metadata."""
+        """Construct a :class:`Document` with merged local-file metadata.
+
+        Deterministic merge precedence from lowest to highest:
+        1. Loader defaults (``file_name``, ``file_extension``)
+        2. Extracted Markdown frontmatter (when enabled)
+        3. ``file_metadata`` callback output
+        4. Explicit ``extra_metadata`` (including CLI ``--meta`` tags)
+        """
+        metadata: dict[str, MetadataFilterValue] = {
+            "file_name": path.name,
+            "file_extension": path.suffix,
+        }
+        if frontmatter:
+            metadata.update(frontmatter)
+        if self._file_metadata is not None:
+            try:
+                callback_meta = self._file_metadata(path)
+            except IngestionError:
+                raise
+            except Exception as exc:
+                raise IngestionError(f"file_metadata callback failed for {path}: {exc}") from exc
+            try:
+                validated_callback = validate_custom_metadata(
+                    callback_meta, context=f"file_metadata for {path}"
+                )
+            except ValueError as exc:
+                raise IngestionError(str(exc)) from exc
+            metadata.update(validated_callback)
+        if self._extra_metadata:
+            metadata.update(self._extra_metadata)
         return Document(
             source=str(path),
             content=content,
             source_class=source_class,
             extractor=extractor,
-            metadata={
-                "file_name": path.name,
-                "file_extension": path.suffix,
-            },
+            metadata=metadata,
         )
 
 
@@ -151,12 +199,19 @@ class FileLoader(_LocalFileLoaderBase):
         allowed_base_dir: Path | None = None,
         extensions: tuple[str, ...] = DEFAULT_EXTENSIONS,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        *,
+        extract_frontmatter: bool = False,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+        file_metadata: FileMetadataCallback | None = None,
     ) -> None:
         super().__init__(
             allowed_base_dir=allowed_base_dir,
             extensions=extensions,
             max_bytes=max_bytes,
+            extra_metadata=extra_metadata,
+            file_metadata=file_metadata,
         )
+        self._extract_frontmatter = extract_frontmatter
 
     async def load(self, source: str) -> list[Document]:
         """Load a single file and return it as zero or one Document.
@@ -193,7 +248,11 @@ class FileLoader(_LocalFileLoaderBase):
             logger.warning("Empty or whitespace-only file: %s", source)
             return []
 
-        return [self._build_document(path, content)]
+        frontmatter: dict[str, MetadataFilterValue] | None = None
+        if self._extract_frontmatter and path.suffix.lower() in FRONTMATTER_EXTENSIONS:
+            frontmatter = parse_frontmatter(content, source=str(path))
+
+        return [self._build_document(path, content, frontmatter=frontmatter)]
 
     def _read_text(self, path: Path) -> str:
         """Validate and read ``path`` synchronously (runs off the event loop).
@@ -225,11 +284,15 @@ class _ExtractedFileLoader(_LocalFileLoaderBase):
         allowed_base_dir: Path | None = None,
         extensions: tuple[str, ...],
         max_bytes: int = DEFAULT_MAX_BYTES,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+        file_metadata: FileMetadataCallback | None = None,
     ) -> None:
         super().__init__(
             allowed_base_dir=allowed_base_dir,
             extensions=extensions,
             max_bytes=max_bytes,
+            extra_metadata=extra_metadata,
+            file_metadata=file_metadata,
         )
         self._extractor = extractor
 
@@ -287,12 +350,17 @@ class PdfLoader(_ExtractedFileLoader):
         allowed_base_dir: Path | None = None,
         extensions: tuple[str, ...] = PDF_EXTENSIONS,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        *,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+        file_metadata: FileMetadataCallback | None = None,
     ) -> None:
         super().__init__(
             pdf_extractor(),
             allowed_base_dir=allowed_base_dir,
             extensions=extensions,
             max_bytes=max_bytes,
+            extra_metadata=extra_metadata,
+            file_metadata=file_metadata,
         )
 
 
@@ -311,12 +379,17 @@ class HtmlLoader(_ExtractedFileLoader):
         allowed_base_dir: Path | None = None,
         extensions: tuple[str, ...] = HTML_EXTENSIONS,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        *,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+        file_metadata: FileMetadataCallback | None = None,
     ) -> None:
         super().__init__(
             html_extractor(),
             allowed_base_dir=allowed_base_dir,
             extensions=extensions,
             max_bytes=max_bytes,
+            extra_metadata=extra_metadata,
+            file_metadata=file_metadata,
         )
 
 
@@ -372,6 +445,10 @@ class CompositeLoader:
 def default_local_loader(
     allowed_base_dir: Path | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    *,
+    extract_frontmatter: bool = False,
+    extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+    file_metadata: FileMetadataCallback | None = None,
 ) -> CompositeLoader:
     """Build the default local-file :class:`CompositeLoader`.
 
@@ -381,11 +458,24 @@ def default_local_loader(
     :class:`ConfigurationError`.
     """
     loaders: list[LoaderProtocol] = [
-        FileLoader(allowed_base_dir=allowed_base_dir, max_bytes=max_bytes),
+        FileLoader(
+            allowed_base_dir=allowed_base_dir,
+            max_bytes=max_bytes,
+            extract_frontmatter=extract_frontmatter,
+            extra_metadata=extra_metadata,
+            file_metadata=file_metadata,
+        ),
     ]
     for loader_cls in (PdfLoader, HtmlLoader):
         try:
-            loaders.append(loader_cls(allowed_base_dir=allowed_base_dir, max_bytes=max_bytes))
+            loaders.append(
+                loader_cls(
+                    allowed_base_dir=allowed_base_dir,
+                    max_bytes=max_bytes,
+                    extra_metadata=extra_metadata,
+                    file_metadata=file_metadata,
+                )
+            )
         except ConfigurationError:
             continue
     return CompositeLoader(loaders)

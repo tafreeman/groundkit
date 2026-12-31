@@ -163,8 +163,8 @@ The table lists the flags you are most likely to need, and
 
 | Command | What it does |
 |---|---|
-| `grk ingest PATH` | Add a file, folder or http(s) URL to a collection. `--dense` also stores embeddings. |
-| `grk search "QUERY"` | Search a collection. `--mode bm25\|dense\|hybrid`, `--top-k` (1 to 50, default 5), `--json`. |
+| `grk ingest PATH` | Add a file, folder or http(s) URL to a collection. `--dense` also stores embeddings. `--meta KEY=VALUE` tags what you add, and `--frontmatter` reads the tags from Markdown files. |
+| `grk search "QUERY"` | Search a collection. `--mode bm25\|dense\|hybrid`, `--top-k` (1 to 50, default 5), `--json`. `--filter KEY=VALUE` or `--filter-json` narrows it by tag. |
 | `grk answer "QUESTION"` | Search, then have a chat model write a cited answer. `--rewrite` rewrites the query first. `--judge` adds an advisory check of the answer. |
 | `grk collections` | List the collections in the index folder. `--json`. |
 | `grk status` | Show a collection's document and chunk counts and its embedding model. `--documents` lists each document's id and source. |
