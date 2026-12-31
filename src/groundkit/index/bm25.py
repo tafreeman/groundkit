@@ -169,10 +169,11 @@ class BM25Index:
         Args:
             query: The search query string.
             top_k: Maximum number of results to return.
-            metadata_filter: Optional equality filter keeping only chunks whose
-                metadata contains every specified key/value pair. Applied
-                before selecting ``top_k`` so filtering never truncates
-                eligible matches.
+            metadata_filter: Optional Chroma-compatible metadata filter keeping
+                only matching chunks (flat equality pairs, ``$eq``/``$ne``/
+                ``$gt``/``$gte``/``$lt``/``$lte``/``$in``/``$nin``, and
+                ``$and``/``$or``). Applied before selecting ``top_k`` so
+                filtering never truncates eligible matches.
 
         Returns:
             ``(chunk, score)`` pairs ranked by descending BM25 score, each

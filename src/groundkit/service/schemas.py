@@ -20,17 +20,26 @@ request was misunderstood and a caller believing a setting took effect.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from groundkit.contracts import Citation, CollectionManifest
 from groundkit.retrieval.search import MAX_QUERY_LEN, MAX_TOP_K, SearchMode
 from groundkit.utils.metadata import (
+    MAX_METADATA_FILTER_DEPTH as MAX_METADATA_FILTER_DEPTH,
+)
+from groundkit.utils.metadata import (
     MAX_METADATA_FILTER_KEY_LEN as MAX_METADATA_FILTER_KEY_LEN,
 )
 from groundkit.utils.metadata import (
     MAX_METADATA_FILTER_KEYS as MAX_METADATA_FILTER_KEYS,
+)
+from groundkit.utils.metadata import (
+    MAX_METADATA_FILTER_NODES as MAX_METADATA_FILTER_NODES,
+)
+from groundkit.utils.metadata import (
+    MAX_METADATA_FILTER_SET_SIZE as MAX_METADATA_FILTER_SET_SIZE,
 )
 from groundkit.utils.metadata import (
     MAX_METADATA_FILTER_VALUE_LEN as MAX_METADATA_FILTER_VALUE_LEN,
@@ -73,13 +82,11 @@ class SearchRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=MAX_TOP_K)
     mode: SearchMode = "bm25"
     rerank: bool = False
-    metadata_filter: dict[str, MetadataFilterValue] | None = None
+    metadata_filter: dict[str, Any] | None = None
 
     @field_validator("metadata_filter")
     @classmethod
-    def _check_metadata_filter(
-        cls, value: dict[str, MetadataFilterValue] | None
-    ) -> dict[str, MetadataFilterValue] | None:
+    def _check_metadata_filter(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         return validate_metadata_filter(value)
 
 

@@ -24,8 +24,8 @@ Both implementations close two ported ARP defects (ADR-0001):
   keyword is a ``TypeError`` at the call site) — the implementation half is
   this module's job: :func:`_matches_filter` is the single place a
   ``metadata_filter`` is ever applied, on both stores, with identical
-  semantics (subset match: every ``(key, value)`` pair in the filter must be
-  present and equal in the chunk's metadata).
+  semantics (flat equality pairs and Chroma-compatible field/logical
+  operators).
 - **Hazard 5 — unescaped delete predicate.** LanceDB deletes through a SQL
   expression string built by the caller. ADR-0004 decision 6: a document ID
   is validated against a strict identifier pattern (:func:`_validate_document_id`,
@@ -420,11 +420,12 @@ class InMemoryVectorStore:
         Args:
             query_embedding: The query vector.
             top_k: Maximum number of results.
-            metadata_filter: Keep only chunks whose metadata contains every
-                given key/value pair; ``None`` means no filter. Applied
-                before truncating to ``top_k`` (see the module docstring's
-                "Filter-then-truncate" section) so a filtered search still
-                returns ``top_k`` results whenever that many chunks match.
+            metadata_filter: Keep only chunks whose metadata satisfies the
+                Chroma-compatible filter expression; ``None`` means no filter.
+                Applied before truncating to ``top_k`` (see the module
+                docstring's "Filter-then-truncate" section) so a filtered
+                search still returns ``top_k`` results whenever that many
+                chunks match.
 
         Returns:
             Up to ``top_k`` ``(chunk, score)`` pairs,
@@ -877,10 +878,10 @@ class LanceDBVectorStore:
         Args:
             query_embedding: The query vector.
             top_k: Maximum number of results.
-            metadata_filter: Keep only chunks whose metadata contains every
-                given key/value pair; ``None`` means no filter. When set,
-                every stored row is fetched and filtered in Python before
-                truncating to ``top_k`` (see the module docstring's
+            metadata_filter: Keep only chunks whose metadata satisfies the
+                Chroma-compatible filter expression; ``None`` means no filter.
+                When set, every stored row is fetched and filtered in Python
+                before truncating to ``top_k`` (see the module docstring's
                 "Filter-then-truncate" section) — metadata is an opaque
                 JSON blob column here, not structured columns, so pushing
                 an arbitrary filter into a LanceDB ``WHERE`` predicate would
