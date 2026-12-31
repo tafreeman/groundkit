@@ -24,7 +24,6 @@ cited authority, so a later reader finds a decision rather than an omission.
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -33,7 +32,7 @@ from pydantic import BaseModel
 from groundkit import snapshots
 from groundkit.contracts import Citation, SearchResponse
 from groundkit.errors import ConfigurationError, RerankerNotConfiguredError, RetrievalError
-from groundkit.index.metadata import is_groundkit_store
+from groundkit.index.metadata import is_groundkit_store, list_collections
 from groundkit.retrieval.citations import resolve_citation
 from groundkit.retrieval.search import MAX_TOP_K
 from groundkit.service.schemas import (
@@ -45,7 +44,6 @@ from groundkit.service.schemas import (
     SearchRequest,
     VerificationVerdict,
 )
-from groundkit.utils.path_safety import is_within_base
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -54,8 +52,6 @@ if TYPE_CHECKING:
 
     from groundkit.retrieval.protocols import RerankerProtocol
     from groundkit.runtime import CollectionRegistry
-
-logger = logging.getLogger(__name__)
 
 #: Every value a tool's declared effect may take. A closed ``Literal`` with one
 #: member, on purpose: Phase 4 exposes no mutating operation, and the type
@@ -413,22 +409,11 @@ async def handle_list_collections(
     """
     del request  # the operation takes no parameters; the signature is uniform
 
-    def _enumerate() -> list[str]:
-        if not ctx.index_dir.is_dir():
-            return []
-
-        names: list[str] = []
-        for path in sorted(ctx.index_dir.glob("*.sqlite3")):
-            if not is_within_base(str(path), ctx.index_dir):
-                logger.debug("Skipping %s: resolves outside the index directory", path.name)
-                continue
-            if not is_groundkit_store(path):
-                logger.debug("Skipping %s: not a groundkit collection", path.name)
-                continue
-            names.append(path.stem)
-        return names
-
-    return await asyncio.to_thread(_enumerate)
+    return await asyncio.to_thread(
+        list_collections,
+        ctx.index_dir,
+        store_probe=is_groundkit_store,
+    )
 
 
 async def handle_index_status(
