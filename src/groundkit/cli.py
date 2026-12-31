@@ -144,7 +144,7 @@ from groundkit.service.schemas import MetadataFilterValue, validate_metadata_fil
 from groundkit.telemetry import configure_logging, configure_tracing
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
     from typing import Any
 
     from groundkit.answer import SearchCallable
@@ -234,6 +234,25 @@ def _build_parser() -> argparse.ArgumentParser:
             "parent). Not meaningful for a URL source: a fetched document has no local "
             "file for this to bound, and its snapshot is contained under --index-dir "
             "instead."
+        ),
+    )
+    ingest.add_argument(
+        "--meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "Attach custom metadata KEY=VALUE to every ingested chunk. Repeatable; "
+            "duplicate keys, invalid keys, and the reserved 'source' key are rejected."
+        ),
+    )
+    ingest.add_argument(
+        "--frontmatter",
+        action="store_true",
+        help=(
+            "Extract flat scalar YAML frontmatter fields from leading '---' blocks "
+            "in Markdown (.md, .markdown) files into chunk metadata without stripping "
+            "file bytes."
         ),
     )
     ingest.add_argument(
@@ -886,6 +905,8 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
             "--dense; without --dense there is no dense path for them to configure"
         )
 
+    extra_metadata = _parse_ingest_metadata(args.meta)
+
     source = args.path
     # Classified before `source` is ever wrapped in a Path() or asked
     # .is_dir() — see _is_url_source's docstring for why the ordering
@@ -897,7 +918,11 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
                 "for it to bound, and the fetched snapshot is contained under "
                 "--index-dir instead (ADR-0016 decision 4)"
             )
-        return await _cmd_ingest_url(args, source)
+        if args.frontmatter:
+            raise ConfigurationError(
+                "--frontmatter is only supported for local Markdown files, not URL sources"
+            )
+        return await _cmd_ingest_url(args, source, extra_metadata=extra_metadata)
 
     path = Path(source)
     if args.base_dir is not None:
@@ -907,7 +932,11 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
     else:
         base_dir = path.parent
 
-    loader = default_local_loader(allowed_base_dir=base_dir)
+    loader = default_local_loader(
+        allowed_base_dir=base_dir,
+        extract_frontmatter=args.frontmatter,
+        extra_metadata=extra_metadata,
+    )
     if not path.is_dir():
         _raise_if_missing_optional_extra(path, loader)
 
@@ -975,7 +1004,12 @@ async def _warn_skipped_optional_files(root: Path, loader: CompositeLoader) -> N
             )
 
 
-async def _cmd_ingest_url(args: argparse.Namespace, source: str) -> int:
+async def _cmd_ingest_url(
+    args: argparse.Namespace,
+    source: str,
+    *,
+    extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
+) -> int:
     """Ingest one URL as a ``source_class="snapshot"`` document (ADR-0016 decision 4).
 
     Always a single-source ingest via :meth:`~groundkit.indexer.Indexer.index_source`
@@ -1000,7 +1034,7 @@ async def _cmd_ingest_url(args: argparse.Namespace, source: str) -> int:
         snapshot_dir = snapshots.snapshot_dir_for(Path(args.index_dir), args.collection)
         indexer = Indexer(
             store,
-            UrlLoader(snapshot_dir),
+            UrlLoader(snapshot_dir, extra_metadata=extra_metadata),
             embedder=embedder,
             vector_store=vector_store,
             collection=args.collection,
@@ -1096,6 +1130,39 @@ async def _cmd_delete(args: argparse.Namespace) -> int:
     else:
         print(_format_delete_report(report, dense=vector_store is not None))
     return 0
+
+
+def _parse_ingest_metadata(
+    raw_meta: list[str] | None,
+) -> dict[str, MetadataFilterValue] | None:
+    """Parse repeatable ``--meta KEY=VALUE`` CLI flags into a metadata dict.
+
+    Fails closed with :class:`~groundkit.errors.ConfigurationError` on missing
+    ``=``, empty keys, duplicate keys, the reserved ``source`` key, or any
+    key/value bound violation shared with
+    :func:`~groundkit.service.schemas.validate_metadata_filter`.
+    """
+    if not raw_meta:
+        return None
+    parsed: dict[str, MetadataFilterValue] = {}
+    for entry in raw_meta:
+        if "=" not in entry:
+            raise ConfigurationError(f"Invalid --meta {entry!r}: expected KEY=VALUE")
+        key, value = entry.split("=", 1)
+        if not key:
+            raise ConfigurationError(f"Invalid --meta {entry!r}: key must not be empty")
+        if key == "source":
+            raise ConfigurationError(
+                "Invalid --meta 'source=...': 'source' is reserved and cannot be overwritten"
+            )
+        if key in parsed:
+            raise ConfigurationError(f"Duplicate --meta key {key!r}")
+        parsed[key] = value
+    try:
+        validate_metadata_filter(parsed)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return parsed
 
 
 async def _cmd_collections(args: argparse.Namespace) -> int:

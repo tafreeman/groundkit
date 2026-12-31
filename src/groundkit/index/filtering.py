@@ -7,8 +7,25 @@ hybrid retrieval enforce one identical matching rule.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
+
+
+def _matches_value(stored: object, wanted: object) -> bool:
+    """True if a stored metadata value equals the wanted one.
+
+    A ``--filter`` value is always text, while frontmatter stores ``year: 2026``
+    as a number and ``draft: true`` as a boolean. Text therefore also matches a
+    stored number or boolean that is written the same way.
+    """
+    if stored == wanted:
+        return True
+    return (
+        isinstance(wanted, str)
+        and isinstance(stored, bool | int | float)
+        and json.dumps(stored) == wanted
+    )
 
 
 def matches_filter(
@@ -30,4 +47,7 @@ def matches_filter(
     """
     if not metadata_filter:
         return True
-    return all(key in metadata and metadata[key] == value for key, value in metadata_filter.items())
+    return all(
+        key in metadata and _matches_value(metadata[key], value)
+        for key, value in metadata_filter.items()
+    )

@@ -32,12 +32,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -1640,6 +1641,17 @@ def _aggregate(outcomes: list[_SourceOutcome]) -> _SourceOutcome:
     )
 
 
+def _custom_metadata(document: Document) -> dict[str, Any]:
+    """The document's metadata without what a local loader derives from its path."""
+    path = Path(document.source)
+    derived = {"file_name": path.name, "file_extension": path.suffix}
+    return {
+        key: value
+        for key, value in document.metadata.items()
+        if key not in derived or derived[key] != value
+    }
+
+
 def _processing_fingerprint(
     document: Document, chunker: ChunkerProtocol, chunking_config: ChunkingConfig | None
 ) -> str:
@@ -1672,7 +1684,13 @@ def _processing_fingerprint(
       leave the text identical, and a skip would then keep the old identity
       stored, which ``resolve_citation`` refuses (ADR-0016 decision 2).
       Documents with no extractor add nothing, so their digests are the same
-      as before this input existed and they are not re-embedded.
+      as before this input existed and they are not re-embedded;
+    - the custom metadata, as canonical JSON, so a changed tag (``--meta``,
+      ``extra_metadata``, ``file_metadata``) or frontmatter field reaches the
+      stored chunks. The file name and extension a local loader fills in are
+      left out, because the source already decides them. A local file with no
+      custom metadata keeps the digest it had before this input existed, so it
+      is not re-embedded.
 
     The consequence on an existing collection is one full re-index the
     first time this runs — the stored hashes were computed the old way, so
@@ -1699,6 +1717,15 @@ def _processing_fingerprint(
     ]
     if document.extractor is not None:
         parts.append(document.extractor.encode())
+    custom_metadata = _custom_metadata(document)
+    if custom_metadata:
+        canonical_metadata = json.dumps(
+            custom_metadata,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        parts.append(canonical_metadata.encode())
     hasher = hashlib.sha256()
     for part in parts:
         hasher.update(part)
