@@ -20,6 +20,7 @@ import json
 import subprocess
 import sys
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -1134,5 +1135,45 @@ def test_lancedb_search_filtered_tie_break_matches_in_memory(tmp_path: Path) -> 
         assert [
             (c.chunk_id, c.content, c.chunk_index, round(score, 6)) for c, score in lance_results
         ] == [(c.chunk_id, c.content, c.chunk_index, round(score, 6)) for c, score in mem_results]
+
+    asyncio.run(run())
+
+
+def test_lancedb_search_projects_non_vector_columns(tmp_path: Path) -> None:
+    """_search_sync projects only chunk columns + _distance, omitting vector without warnings."""
+
+    async def run() -> None:
+        store = await LanceDBVectorStore.open(tmp_path / "lancedb")
+        chunks = [
+            _make_chunk(
+                f"c{i}",
+                "d0",
+                f"passage {i}",
+                chunk_index=i,
+                extra_metadata={"tag": "keep" if i % 2 == 0 else "drop"},
+            )
+            for i in range(4)
+        ]
+        await store.add(chunks, [_unit_vector(i % _DIMS) for i in range(4)])
+
+        expected_columns = set(dense_module._SEARCH_PROJECTION_COLUMNS)
+        schema_non_vector_columns = set(store._table.schema.names) - {dense_module._VECTOR_COLUMN}
+        assert expected_columns == schema_non_vector_columns | {"_distance"}
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            unfiltered_rows = store._search_sync(_unit_vector(0), 2, exhaustive=False)
+            filtered_rows = store._search_sync(_unit_vector(0), 4, exhaustive=True)
+
+        deprecation_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert deprecation_warnings == [], [str(w.message) for w in deprecation_warnings]
+
+        assert len(unfiltered_rows) == 2
+        assert len(filtered_rows) == 4
+        for rows in (unfiltered_rows, filtered_rows):
+            for row in rows:
+                assert dense_module._VECTOR_COLUMN not in row
+                assert "_distance" in row
+                assert set(row.keys()) == expected_columns
 
     asyncio.run(run())
