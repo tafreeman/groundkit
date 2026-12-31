@@ -30,10 +30,14 @@ from groundkit.runtime import CollectionRegistry
 from groundkit.service.api import VALIDATION_ERROR_KIND, create_app
 from groundkit.service.mcp_server import build_mcp_server, list_tool_definitions
 from groundkit.service.schemas import (
+    MAX_METADATA_FILTER_DEPTH,
     MAX_METADATA_FILTER_KEY_LEN,
     MAX_METADATA_FILTER_KEYS,
+    MAX_METADATA_FILTER_NODES,
+    MAX_METADATA_FILTER_SET_SIZE,
     MAX_METADATA_FILTER_VALUE_LEN,
     SearchRequest,
+    validate_metadata_filter,
 )
 from groundkit.service.tools import ServiceContext
 
@@ -87,6 +91,105 @@ class TestMatchesFilterHelper:
         assert matches_filter(meta, {"version": 2, "published": True}) is True
         assert matches_filter(meta, {"file_extension": ".txt"}) is False
         assert matches_filter(meta, {"file_extension": ".md", "missing": "x"}) is False
+
+    def test_field_operators_and_logical_combinators(self) -> None:
+        meta = {
+            "year": 2025,
+            "score_band": 2.5,
+            "category": "runbook",
+            "status": "active",
+            "published": True,
+            "date": "2025-06-15",
+        }
+        assert matches_filter(meta, {"category": {"$eq": "runbook"}}) is True
+        assert matches_filter(meta, {"category": {"$eq": "guide"}}) is False
+        assert matches_filter(meta, {"status": {"$ne": "archived"}}) is True
+        assert matches_filter(meta, {"status": {"$ne": "active"}}) is False
+
+        assert matches_filter(meta, {"year": {"$gt": 2024}}) is True
+        assert matches_filter(meta, {"year": {"$gt": 2025}}) is False
+        assert matches_filter(meta, {"year": {"$gte": 2025}}) is True
+        assert matches_filter(meta, {"year": {"$lt": 2026}}) is True
+        assert matches_filter(meta, {"year": {"$lt": 2025}}) is False
+        assert matches_filter(meta, {"year": {"$lte": 2025}}) is True
+        assert matches_filter(meta, {"year": {"$gte": 2024, "$lt": 2026}}) is True
+        assert matches_filter(meta, {"year": {"$gte": 2024, "$lt": 2025}}) is False
+        assert matches_filter(meta, {"score_band": {"$gt": 2, "$lte": 2.5}}) is True
+        assert matches_filter(meta, {"year": {"$eq": 2025.0}}) is True
+        assert matches_filter(meta, {"date": {"$gte": "2025-01-01", "$lt": "2026-01-01"}}) is True
+
+        assert matches_filter(meta, {"category": {"$in": ["guide", "runbook"]}}) is True
+        assert matches_filter(meta, {"category": {"$in": ["guide", "spec"]}}) is False
+        assert matches_filter(meta, {"status": {"$nin": ["archived", "deleted"]}}) is True
+        assert matches_filter(meta, {"status": {"$nin": ["active", "archived"]}}) is False
+
+        # Nested $and / $or scenario
+        scenario_filter = {
+            "$and": [
+                {"year": {"$gte": 2025}},
+                {"category": {"$in": ["guide", "runbook"]}},
+                {"status": {"$ne": "archived"}},
+            ]
+        }
+        assert matches_filter(meta, scenario_filter) is True
+        assert (
+            matches_filter(
+                meta,
+                {"$or": [{"category": "spec"}, {"year": {"$gte": 2025}}]},
+            )
+            is True
+        )
+        assert (
+            matches_filter(
+                meta,
+                {"$or": [{"category": "spec"}, {"year": {"$lt": 2020}}]},
+            )
+            is False
+        )
+
+    def test_strict_type_semantics_and_missing_keys(self) -> None:
+        # bool never compares equal to int/float
+        assert matches_filter({"flag": True}, {"flag": 1}) is False
+        assert matches_filter({"flag": False}, {"flag": 0}) is False
+        assert matches_filter({"flag": True}, {"flag": 1.0}) is False
+        assert matches_filter({"count": 1}, {"count": True}) is False
+        assert matches_filter({"count": 0}, {"count": False}) is False
+        assert matches_filter({"flag": True}, {"flag": {"$eq": 1}}) is False
+        assert matches_filter({"flag": True}, {"flag": {"$ne": 1}}) is True
+        assert matches_filter({"flag": True}, {"flag": {"$in": [1, 0, "true"]}}) is False
+        assert matches_filter({"count": 1}, {"count": {"$in": [True, False]}}) is False
+        assert matches_filter({"flag": True}, {"flag": {"$nin": [1, 0]}}) is True
+        assert matches_filter({"flag": True}, {"flag": {"$gt": 0}}) is False
+        assert matches_filter({"count": 1}, {"count": {"$gt": False}}) is False
+
+        # Incompatible types in ordered comparisons fail closed
+        assert matches_filter({"year": "2025"}, {"year": {"$gte": 2025}}) is False
+        assert matches_filter({"year": 2025}, {"year": {"$gte": "2025"}}) is False
+        assert matches_filter({"val": float("nan")}, {"val": {"$gte": 0}}) is False
+        assert matches_filter({"val": float("nan")}, {"val": {"$lt": 100}}) is False
+
+        # Missing keys fail closed on positive matches, match on negations ($ne / $nin)
+        empty_meta: dict[str, Any] = {}
+        assert matches_filter(empty_meta, {"status": "archived"}) is False
+        assert matches_filter(empty_meta, {"status": {"$eq": "archived"}}) is False
+        assert matches_filter(empty_meta, {"year": {"$gt": 2020}}) is False
+        assert matches_filter(empty_meta, {"year": {"$gte": 2020}}) is False
+        assert matches_filter(empty_meta, {"year": {"$lt": 2030}}) is False
+        assert matches_filter(empty_meta, {"year": {"$lte": 2030}}) is False
+        assert matches_filter(empty_meta, {"status": {"$in": ["active"]}}) is False
+        assert matches_filter(empty_meta, {"status": {"$ne": "archived"}}) is True
+        assert matches_filter(empty_meta, {"status": {"$nin": ["archived", "deleted"]}}) is True
+
+    def test_unvalidated_malformed_expressions_fail_closed(self) -> None:
+        meta = {"a": 1}
+        assert matches_filter(meta, {"$unknown": [{"a": 1}]}) is False
+        assert matches_filter(meta, {"$and": []}) is False
+        assert matches_filter(meta, {"$or": []}) is False
+        assert matches_filter(meta, {"$and": [{}]}) is False
+        assert matches_filter(meta, {"a": {}}) is False
+        assert matches_filter(meta, {"a": {"$regex": ".*"}}) is False
+        assert matches_filter(meta, {"a": {"$in": "not-a-list"}}) is False
+        assert matches_filter(meta, {"a": {"$nin": "not-a-list"}}) is False
 
 
 class TestBM25MetadataFilter:
@@ -305,6 +408,88 @@ class TestSearchRequestMetadataFilterSchema:
             "published": True,
             "doc.type-1": "",
         }
+
+    def test_accepts_chroma_operators_and_nested_combinators(self) -> None:
+        expr: dict[str, Any] = {
+            "$and": [
+                {"year": {"$gte": 2025, "$lt": 2030}},
+                {"category": {"$in": ["guide", "runbook"]}},
+                {"status": {"$ne": "archived"}},
+                {
+                    "$or": [
+                        {"team": "core"},
+                        {"priority": {"$gt": 1}},
+                        {"tag": {"$nin": ["deprecated", "draft"]}},
+                        {"published": {"$eq": True}},
+                    ]
+                },
+            ]
+        }
+        req = SearchRequest(query="retry policy", metadata_filter=expr)
+        assert req.metadata_filter == expr
+
+    def test_accepts_boundary_depth_nodes_and_set_size(self) -> None:
+        # Exactly MAX_METADATA_FILTER_DEPTH nested $and levels
+        nested: dict[str, Any] = {"team": "core"}
+        for _ in range(MAX_METADATA_FILTER_DEPTH):
+            nested = {"$and": [nested]}
+        assert SearchRequest(query="retry", metadata_filter=nested).metadata_filter == nested
+
+        # Exactly MAX_METADATA_FILTER_SET_SIZE items in $in
+        max_set = {"tag": {"$in": [f"t{i}" for i in range(MAX_METADATA_FILTER_SET_SIZE)]}}
+        assert SearchRequest(query="retry", metadata_filter=max_set).metadata_filter == max_set
+
+        # Exactly MAX_METADATA_FILTER_NODES (1 $and + 31 leaf nodes = 32)
+        max_nodes = {"$and": [{f"k{i}": i} for i in range(MAX_METADATA_FILTER_NODES - 1)]}
+        assert SearchRequest(query="retry", metadata_filter=max_nodes).metadata_filter == max_nodes
+
+    @pytest.mark.parametrize(
+        "bad_filter",
+        [
+            {"$regex": ".*"},
+            {"$eq": 1},
+            {"field": {"$regex": ".*"}},
+            {"field": {"$contains": "foo"}},
+            {"field": {"$and": [{"a": 1}]}},
+            {"field": {}},
+            {"$and": []},
+            {"$or": []},
+            {"$and": {"a": 1}},
+            {"$or": "not-a-list"},
+            {"$and": [{}]},
+            {"$or": ["not-a-dict"]},
+            {"field": {"$in": []}},
+            {"field": {"$nin": []}},
+            {"field": {"$in": "not-a-list"}},
+            {"field": {"$nin": {"a": 1}}},
+            {"field": {"$in": [None]}},
+            {"field": {"$in": [{"nested": 1}]}},
+            {"field": {"$in": [float("nan")]}},
+            {"field": {"$in": ["v" * (MAX_METADATA_FILTER_VALUE_LEN + 1)]}},
+            {"field": {"$in": [f"t{i}" for i in range(MAX_METADATA_FILTER_SET_SIZE + 1)]}},
+            {"field": {"$gt": True}},
+            {"field": {"$gte": False}},
+            {"field": {"$lt": None}},
+            {"field": {"$lte": float("inf")}},
+            {"field": {"$eq": float("nan")}},
+            {"field": {"$ne": None}},
+            {"field": {"$eq": "v" * (MAX_METADATA_FILTER_VALUE_LEN + 1)}},
+            {"$or": [{"bad key": "x"}]},
+            # Exceeds MAX_METADATA_FILTER_DEPTH
+            {"$and": [{"$and": [{"$and": [{"$and": [{"$and": [{"a": 1}]}]}]}]}]},
+            # Exceeds MAX_METADATA_FILTER_NODES (1 $and + 32 leaf nodes = 33)
+            {"$and": [{f"k{i}": i} for i in range(MAX_METADATA_FILTER_NODES)]},
+        ],
+    )
+    def test_rejects_invalid_operator_expressions(self, bad_filter: dict[str, Any]) -> None:
+        with pytest.raises(ValidationError):
+            SearchRequest(query="retry policy", metadata_filter=bad_filter)
+
+    def test_validate_metadata_filter_rejects_non_dict_and_non_string_keys(self) -> None:
+        with pytest.raises(ValueError, match="must be a dict"):
+            validate_metadata_filter(["not", "a", "dict"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="must be strings"):
+            validate_metadata_filter({123: "val"})  # type: ignore[dict-item]
 
     @pytest.mark.parametrize(
         "bad_filter",
@@ -559,3 +744,285 @@ class TestCliMetadataFilter:
         assert rc != 0
         err = capsys.readouterr().err
         assert "error:" in err
+
+    def test_cli_search_and_answer_with_filter_json(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        index_dir, corpus, _embedder = asyncio.run(_seed_mixed_collection(tmp_path, dense=True))
+        runbook_source = str(corpus / "runbook.md")
+        filter_json = json.dumps(
+            {
+                "$and": [
+                    {"file_extension": {"$in": [".md", ".rst"]}},
+                    {"source": {"$ne": str(corpus / "guide.md")}},
+                ]
+            }
+        )
+
+        for mode in ("bm25", "dense", "hybrid"):
+            argv = [
+                "search",
+                "retry policy",
+                "--index-dir",
+                str(index_dir),
+                "--mode",
+                mode,
+                "--top-k",
+                "5",
+                "--filter-json",
+                filter_json,
+                "--json",
+            ]
+            if mode in ("dense", "hybrid"):
+                argv.extend(["--embed-provider", "inmemory"])
+            rc = main(argv)
+            assert rc == 0
+            data = json.loads(capsys.readouterr().out)
+            assert [r["source"] for r in data["results"]] == [runbook_source]
+
+        monkeypatch.setattr("groundkit.cli.build_chat", lambda _cfg: _ScriptedChat())
+        rc = main(
+            [
+                "answer",
+                "What is the retry policy?",
+                "--index-dir",
+                str(index_dir),
+                "--filter-json",
+                json.dumps({"$or": [{"source": runbook_source}, {"file_extension": ".rst"}]}),
+                "--json",
+            ]
+        )
+        assert rc == 0
+        answer_data = json.loads(capsys.readouterr().out)
+        assert [r["source"] for r in answer_data["results"]] == [runbook_source]
+
+    @pytest.mark.parametrize("subcommand", ["search", "answer"])
+    @pytest.mark.parametrize(
+        "filter_args",
+        [
+            ["--filter-json", "{invalid-json"],
+            ["--filter-json", '["not", "an", "object"]'],
+            ["--filter-json", '{"file_extension": {"$regex": ".*"}}'],
+            ["--filter-json", '{"$or": []}'],
+            ["--filter-json", '{"year": {"$gt": true}}'],
+            ["--filter", "file_extension=.md", "--filter-json", '{"file_extension": ".md"}'],
+        ],
+    )
+    def test_cli_rejects_invalid_filter_json_and_combined_flags(
+        self,
+        tmp_path: Path,
+        subcommand: str,
+        filter_args: list[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        rc = main(
+            [
+                subcommand,
+                "retry policy",
+                "--index-dir",
+                str(tmp_path / "nonexistent"),
+                *filter_args,
+            ]
+        )
+        assert rc != 0
+        err = capsys.readouterr().err
+        assert "error:" in err
+
+
+class TestCrossStoreOperatorParity:
+    def test_bm25_inmemory_and_lancedb_parity_across_all_operators(self, tmp_path: Path) -> None:
+        chunks = [
+            _chunk(
+                "c1",
+                "retry policy alpha",
+                metadata={
+                    "year": 2025,
+                    "category": "runbook",
+                    "status": "active",
+                    "priority": 3,
+                    "published": True,
+                },
+            ),
+            _chunk(
+                "c2",
+                "retry policy beta",
+                metadata={
+                    "year": 2026,
+                    "category": "guide",
+                    "priority": 2,
+                    "published": False,
+                },
+            ),
+            _chunk(
+                "c3",
+                "retry policy gamma",
+                metadata={
+                    "year": 2024,
+                    "category": "guide",
+                    "status": "archived",
+                    "priority": 1,
+                    "published": 1,
+                },
+            ),
+            _chunk(
+                "c4",
+                "retry policy delta",
+                metadata={
+                    "year": 2025,
+                    "category": "notes",
+                    "status": "draft",
+                    "priority": 0,
+                    "published": 0,
+                },
+            ),
+        ]
+
+        bm25 = BM25Index()
+        bm25.index_chunks(chunks)
+
+        async def run() -> None:
+            mem = InMemoryVectorStore()
+            lance = await LanceDBVectorStore.open(tmp_path / "lance")
+            vectors = [[1.0, 0.0, 0.0, 0.0]] * len(chunks)
+            await mem.add(chunks, vectors)
+            await lance.add(chunks, vectors)
+
+            cases: list[tuple[dict[str, Any], set[str]]] = [
+                ({"category": "guide"}, {"c2", "c3"}),
+                ({"category": {"$eq": "runbook"}}, {"c1"}),
+                ({"status": {"$ne": "archived"}}, {"c1", "c2", "c4"}),
+                ({"year": {"$gt": 2025}}, {"c2"}),
+                ({"year": {"$gte": 2025}}, {"c1", "c2", "c4"}),
+                ({"year": {"$lt": 2025}}, {"c3"}),
+                ({"year": {"$lte": 2025}}, {"c1", "c3", "c4"}),
+                ({"category": {"$in": ["guide", "runbook"]}}, {"c1", "c2", "c3"}),
+                ({"status": {"$nin": ["archived", "draft"]}}, {"c1", "c2"}),
+                # Strict bool vs int parity
+                ({"published": True}, {"c1"}),
+                ({"published": 1}, {"c3"}),
+                ({"published": False}, {"c2"}),
+                ({"published": 0}, {"c4"}),
+                ({"published": {"$in": [True]}}, {"c1"}),
+                ({"published": {"$ne": 1}}, {"c1", "c2", "c4"}),
+                # Nested $and / $or
+                (
+                    {
+                        "$and": [
+                            {"year": {"$gte": 2025}},
+                            {"category": {"$in": ["guide", "runbook"]}},
+                            {"status": {"$ne": "archived"}},
+                        ]
+                    },
+                    {"c1", "c2"},
+                ),
+                (
+                    {
+                        "$or": [
+                            {"priority": {"$gte": 3}},
+                            {"$and": [{"category": "guide"}, {"year": {"$lt": 2025}}]},
+                        ]
+                    },
+                    {"c1", "c3"},
+                ),
+            ]
+
+            query_vec = [1.0, 0.0, 0.0, 0.0]
+            for filt, expected_ids in cases:
+                bm25_hits = bm25.search("retry policy", top_k=10, metadata_filter=filt)
+                mem_hits = await mem.search(query_vec, top_k=10, metadata_filter=filt)
+                lance_hits = await lance.search(query_vec, top_k=10, metadata_filter=filt)
+                bm25_ids = {c.chunk_id for c, _ in bm25_hits}
+                mem_ids = {c.chunk_id for c, _ in mem_hits}
+                lance_ids = {c.chunk_id for c, _ in lance_hits}
+                assert bm25_ids == expected_ids, f"BM25 mismatch for {filt}: {bm25_ids}"
+                assert mem_ids == expected_ids, f"InMemory mismatch for {filt}: {mem_ids}"
+                assert lance_ids == expected_ids, f"LanceDB mismatch for {filt}: {lance_ids}"
+
+        asyncio.run(run())
+
+    def test_rest_and_mcp_accept_operator_dicts_and_reject_unknown_operators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        index_dir, corpus, embedder = asyncio.run(_seed_mixed_collection(tmp_path, dense=True))
+        runbook_source = str(corpus / "runbook.md")
+        rich_filter = {
+            "$and": [
+                {"file_extension": {"$in": [".md", ".rst"]}},
+                {"source": {"$ne": str(corpus / "guide.md")}},
+            ]
+        }
+
+        async def _open_vectors(collection: str) -> LanceDBVectorStore:
+            return await LanceDBVectorStore.open(dense_store_path(index_dir, collection))
+
+        rest_ctx = ServiceContext(
+            registry=CollectionRegistry(
+                index_dir, embedder=embedder, vector_store_factory=_open_vectors
+            ),
+            index_dir=index_dir,
+            base_dir=corpus,
+        )
+        app = create_app(rest_ctx)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            resp = client.post(
+                "/v1/search",
+                json={
+                    "query": "retry policy",
+                    "top_k": 5,
+                    "mode": "hybrid",
+                    "metadata_filter": rich_filter,
+                },
+            )
+            assert resp.status_code == 200
+            assert [r["source"] for r in resp.json()["results"]] == [runbook_source]
+
+        async def run_mcp() -> None:
+            mcp_ctx = ServiceContext(
+                registry=CollectionRegistry(
+                    index_dir, embedder=embedder, vector_store_factory=_open_vectors
+                ),
+                index_dir=index_dir,
+                base_dir=corpus,
+            )
+            server = build_mcp_server(mcp_ctx)
+            try:
+                async with Client(server, mode="legacy") as mcp_client:
+                    ok = await mcp_client.call_tool(
+                        "search",
+                        {
+                            "query": "retry policy",
+                            "top_k": 5,
+                            "mode": "hybrid",
+                            "metadata_filter": rich_filter,
+                        },
+                    )
+                    assert not ok.is_error
+                    assert isinstance(ok.structured_content, dict)
+                    assert [r["source"] for r in ok.structured_content["results"]] == [
+                        runbook_source
+                    ]
+
+                    called = False
+
+                    async def _boom(*_args: Any, **_kwargs: Any) -> SearchResponse:
+                        nonlocal called
+                        called = True
+                        raise AssertionError("Retriever.search should not be called")
+
+                    monkeypatch.setattr(Retriever, "search", _boom)
+                    bad = await mcp_client.call_tool(
+                        "search",
+                        {
+                            "query": "retry policy",
+                            "metadata_filter": {"file_extension": {"$regex": ".*"}},
+                        },
+                    )
+                    assert bad.is_error
+                    assert called is False
+            finally:
+                await mcp_ctx.registry.aclose()
+
+        asyncio.run(run_mcp())

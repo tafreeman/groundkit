@@ -372,8 +372,9 @@ class VectorStoreProtocol(Protocol):
     ) -> list[tuple[Chunk, float]]:
         """Return the most similar chunks as ``(chunk, score)`` pairs.
 
-        ``metadata_filter`` keeps only chunks whose metadata contains all
-        specified key/value pairs — it is never accepted-and-ignored.
+        ``metadata_filter`` keeps only chunks whose metadata satisfies the
+        filter expression (via :func:`~groundkit.index.filtering.matches_filter`)
+        — it is never accepted-and-ignored.
 
         Returns ``(Chunk, score)`` rather than ``RetrievalResult`` for the
         same reason ``BM25Index.search`` does: only ``Document`` carries a
@@ -451,9 +452,10 @@ class LexicalIndexProtocol(Protocol):
     ) -> list[tuple[Chunk, float]]:
         """Return ``(chunk, score)`` pairs ranked by descending relevance.
 
-        ``metadata_filter`` keeps only chunks whose metadata contains all
-        specified key/value pairs — applied before selecting ``top_k`` so
-        filtering never truncates eligible matches.
+        ``metadata_filter`` keeps only chunks whose metadata satisfies the
+        filter expression (via :func:`~groundkit.index.filtering.matches_filter`)
+        — applied before selecting ``top_k`` so filtering never truncates
+        eligible matches.
 
         Scores are ``>= 0.0``. An empty query or an empty index returns
         ``[]``.

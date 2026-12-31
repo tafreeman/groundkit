@@ -276,8 +276,10 @@ class Retriever:
                 (vector only), or ``"hybrid"`` (RRF fusion of both,
                 ADR-0005; the response's ``metadata["stage"]`` reports it
                 as ``"fusion"``).
-            metadata_filter: Optional equality filter keeping only chunks whose
-                metadata contains every specified key/value pair. Applied to
+            metadata_filter: Optional Chroma-compatible metadata filter keeping
+                only matching chunks (flat equality pairs, field operators
+                ``$eq``/``$ne``/``$gt``/``$gte``/``$lt``/``$lte``/``$in``/
+                ``$nin``, and logical combinators ``$and``/``$or``). Applied to
                 every active retrieval branch (BM25, dense, or both in hybrid
                 mode). Never attached to OpenTelemetry spans.
 

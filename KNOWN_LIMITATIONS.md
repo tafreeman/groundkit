@@ -188,16 +188,23 @@ file describes the `main` branch. The latest PyPI release is 0.2.2
 - **A document record is read once per search.** A document deleted between two
   hits on it inside one `search` call still resolves from the earlier read.
   Fail-closed behaviour across searches is unaffected.
-- **Metadata filtering is equality-only.** A filter matches when every
-  key/value pair is present and equal: no ranges, `in`, prefix, negation, or
-  nesting. Equality filtering is supported uniformly across `bm25`, `dense`, and
-  `hybrid` modes via `Retriever.search`, REST `/v1/search`, MCP `search`,
-  `grk search --filter`, and `grk answer --filter`, with bounded key count,
-  key/value lengths, and key charset validation at the API and CLI boundaries.
+- **Metadata filtering supports bounded Chroma-compatible operators, with no
+  substring, prefix, or regex matching.** `metadata_filter` accepts flat
+  AND-joined equality pairs (`{"key": value}`), field operators (`$eq`, `$ne`,
+  `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`), and nested logical combinators
+  (`$and`, `$or`) uniformly across `bm25`, `dense`, and `hybrid` modes via
+  `Retriever.search`, REST `/v1/search`, MCP `search`, `grk search
+  --filter`/`--filter-json`, and `grk answer --filter`/`--filter-json`.
+  Validation at the API and CLI boundaries enforces strict key charsets and
+  bounded limits (at most 16 keys per object, 64-character keys, 256-character
+  string values, nesting depth 4, 32 total operator/expression nodes, and 32
+  elements per `$in`/`$nin` list). Substring, prefix, regex, and full-text
+  metadata operators are intentionally unsupported.
 - **A filtered dense search costs O(corpus).** Metadata is one JSON blob, not
   columns, and the store keeps caller-controlled values out of LanceDB
-  `WHERE` predicates (ADR-0004 decision 6). A filter therefore over-fetches the whole
-  table and filters in Python.
+  `WHERE` predicates (ADR-0004 decision 6). Every metadata filter — flat
+  equality or nested operator expression — therefore over-fetches the whole
+  table and evaluates in Python via `matches_filter`.
 - **An unfiltered dense search also scores every vector.** groundkit builds no
   approximate nearest-neighbour index, so LanceDB scans the whole table for each
   dense or hybrid query. From a clone, `scripts/check_dense_index.py` reports this

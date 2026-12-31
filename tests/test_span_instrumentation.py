@@ -374,6 +374,42 @@ class TestRetrieveSpan:
         _assert_no_leak(fake_tracer, sentinel_key)
         _assert_no_leak(fake_tracer, sentinel_val)
 
+    def test_search_span_never_attaches_nested_operator_filter_keys_or_values(
+        self, tmp_path: Path, fake_tracer: _FakeTracer
+    ) -> None:
+        """Nested Chroma operator filter keys, operators, and values must never reach spans."""
+        sentinel_key_a = "secret_tenant_key_4f9c"
+        sentinel_val_a = "secret-tenant-val-3b8a"
+        sentinel_key_b = "secret_tier_key_9e1d"
+        sentinel_val_b = "secret-tier-val-6c5f"
+
+        async def run() -> None:
+            store = await _populated_store(tmp_path)
+            try:
+                retriever = await Retriever.open(store)
+                await retriever.search(
+                    "retrieval documents",
+                    metadata_filter={
+                        "$and": [
+                            {sentinel_key_a: {"$in": [sentinel_val_a, "other"]}},
+                            {
+                                "$or": [
+                                    {sentinel_key_b: {"$ne": sentinel_val_b}},
+                                    {"year": {"$gte": 2025}},
+                                ]
+                            },
+                        ]
+                    },
+                )
+            finally:
+                await store.close()
+
+        asyncio.run(run())
+        [span] = fake_tracer.spans
+        assert span.name == "groundkit.retrieve.search"
+        for sentinel in (sentinel_key_a, sentinel_val_a, sentinel_key_b, sentinel_val_b):
+            _assert_no_leak(fake_tracer, sentinel)
+
 
 # ── Synthesize: groundkit.synthesize.synthesize ─────────────────────────────
 

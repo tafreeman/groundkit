@@ -243,8 +243,8 @@ class AnswerPipeline:
             top_k: Result cap forwarded to ``search`` unchanged; ``None``
                 defers to whatever default ``search`` itself applies.
             mode: Search mode forwarded to ``search`` unchanged.
-            metadata_filter: Optional equality filter forwarded to ``search``
-                unchanged.
+            metadata_filter: Optional Chroma-compatible metadata filter
+                forwarded to ``search`` unchanged.
 
         Returns:
             The composed :class:`AnswerReport`.

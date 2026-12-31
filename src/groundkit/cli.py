@@ -272,7 +272,18 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help=(
             "Require chunk metadata KEY to equal VALUE. Repeatable for AND "
-            "filtering; duplicate keys or malformed entries are rejected."
+            "filtering; duplicate keys or malformed entries are rejected. "
+            "Cannot be combined with --filter-json."
+        ),
+    )
+    search.add_argument(
+        "--filter-json",
+        default=None,
+        metavar="JSON",
+        help=(
+            "JSON object specifying a Chroma-compatible metadata filter "
+            "($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $and, $or). "
+            "Cannot be combined with --filter."
         ),
     )
     search.add_argument(
@@ -337,7 +348,18 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help=(
             "Require chunk metadata KEY to equal VALUE. Repeatable for AND "
-            "filtering; duplicate keys or malformed entries are rejected."
+            "filtering; duplicate keys or malformed entries are rejected. "
+            "Cannot be combined with --filter-json."
+        ),
+    )
+    answer.add_argument(
+        "--filter-json",
+        default=None,
+        metavar="JSON",
+        help=(
+            "JSON object specifying a Chroma-compatible metadata filter "
+            "($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $and, $or). "
+            "Cannot be combined with --filter."
         ),
     )
     answer.add_argument(
@@ -1219,6 +1241,32 @@ def _parse_metadata_filters(raw_filters: list[str] | None) -> dict[str, Metadata
     return parsed
 
 
+def _resolve_metadata_filter(
+    raw_filters: list[str] | None,
+    raw_filter_json: str | None,
+) -> dict[str, Any] | None:
+    """Resolve ``--filter`` or ``--filter-json`` into a validated metadata filter.
+
+    Rejects combining both flags in one command, invalid JSON, non-object JSON,
+    or any validation failure with :class:`~groundkit.errors.ConfigurationError`.
+    """
+    if raw_filters and raw_filter_json is not None:
+        raise ConfigurationError("Cannot combine --filter and --filter-json; use one or the other")
+    if raw_filter_json is not None:
+        try:
+            parsed_json = json.loads(raw_filter_json)
+        except json.JSONDecodeError as exc:
+            raise ConfigurationError(f"Invalid --filter-json: {exc}") from exc
+        if not isinstance(parsed_json, dict):
+            raise ConfigurationError("Invalid --filter-json: expected a JSON object")
+        try:
+            validate_metadata_filter(parsed_json)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        return parsed_json
+    return _parse_metadata_filters(raw_filters)
+
+
 def _wrap_search_with_reranker(
     search: SearchCallable,
     reranker: RerankerProtocol,
@@ -1273,7 +1321,7 @@ async def _cmd_search(args: argparse.Namespace) -> int:
     reranker = build_reranker_from_args(args)
     if reranker is not None and args.top_k is not None and not 1 <= args.top_k <= MAX_TOP_K:
         raise ConfigurationError(f"--top-k must be between 1 and {MAX_TOP_K}, got {args.top_k}")
-    metadata_filter = _parse_metadata_filters(args.filter)
+    metadata_filter = _resolve_metadata_filter(args.filter, args.filter_json)
 
     runtime, embedder = await _open_read_runtime(args)
     try:
@@ -1325,7 +1373,7 @@ async def _cmd_answer(args: argparse.Namespace) -> int:
     reranker = build_reranker_from_args(args)
     if reranker is not None and args.top_k is not None and not 1 <= args.top_k <= MAX_TOP_K:
         raise ConfigurationError(f"--top-k must be between 1 and {MAX_TOP_K}, got {args.top_k}")
-    metadata_filter = _parse_metadata_filters(args.filter)
+    metadata_filter = _resolve_metadata_filter(args.filter, args.filter_json)
 
     runtime, embedder = await _open_read_runtime(args)
     chat: ChatProtocol | None = None
