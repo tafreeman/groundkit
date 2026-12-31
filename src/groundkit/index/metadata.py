@@ -30,10 +30,10 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, TypeVar
+from typing import Any, Final, Literal, TypeVar
 
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
@@ -48,6 +48,13 @@ _T = TypeVar("_T")
 #: Keeps every query below SQLite's historical 999-parameter default while still
 #: executing all chunks inside a single locked worker-thread call.
 _SQLITE_IN_CHUNK_SIZE: Final[int] = 900
+
+#: Static allow-list of SQL query prefixes for source-keyed single-column
+#: lookups so no arbitrary column name can ever be interpolated into SQL.
+_SOURCE_COLUMN_QUERY_PREFIX: Final[dict[Literal["content_hash", "document_id"], str]] = {
+    "content_hash": "SELECT source, content_hash FROM documents WHERE source IN (",
+    "document_id": "SELECT source, document_id FROM documents WHERE source IN (",
+}
 
 #: Allowed characters for a collection name: ASCII letters, digits, and the
 #: conservative separators ``-``, ``_``, ``.``. The character class alone
@@ -580,27 +587,7 @@ class SQLiteMetadataStore:
         Raises:
             StorageError: On a backend failure.
         """
-        unique_sources = list(dict.fromkeys(sources))
-        if not unique_sources:
-            return {}
-
-        def _op() -> dict[str, str]:
-            result: dict[str, str] = {}
-            for offset in range(0, len(unique_sources), _SQLITE_IN_CHUNK_SIZE):
-                batch = unique_sources[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                placeholders = ", ".join("?" * len(batch))
-                # Safe: ``placeholders`` is strictly a comma-separated sequence of
-                # ``?`` parameter markers; all sources are passed as bound parameters.
-                query = (
-                    "SELECT source, content_hash "  # noqa: S608
-                    f"FROM documents WHERE source IN ({placeholders})"
-                )
-                cur = self._conn.execute(query, batch)
-                for row in cur.fetchall():
-                    result[str(row[0])] = str(row[1])
-            return result
-
-        return await self._run(_op)
+        return await self._get_document_column_by_sources(sources, "content_hash")
 
     async def get_document_ids(self, sources: Iterable[str]) -> dict[str, str]:
         """Return ``{source: document_id}`` for stored ``sources`` in one batch.
@@ -622,21 +609,25 @@ class SQLiteMetadataStore:
         Raises:
             StorageError: On a backend failure.
         """
+        return await self._get_document_column_by_sources(sources, "document_id")
+
+    async def _get_document_column_by_sources(
+        self,
+        sources: Iterable[str],
+        column: Literal["content_hash", "document_id"],
+    ) -> dict[str, str]:
+        query_prefix = _SOURCE_COLUMN_QUERY_PREFIX[column]
         unique_sources = list(dict.fromkeys(sources))
         if not unique_sources:
             return {}
 
         def _op() -> dict[str, str]:
             result: dict[str, str] = {}
-            for offset in range(0, len(unique_sources), _SQLITE_IN_CHUNK_SIZE):
-                batch = unique_sources[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                placeholders = ", ".join("?" * len(batch))
-                # Safe: ``placeholders`` is strictly a comma-separated sequence of
-                # ``?`` parameter markers; all sources are passed as bound parameters.
-                query = (
-                    "SELECT source, document_id "  # noqa: S608
-                    f"FROM documents WHERE source IN ({placeholders})"
-                )
+            for batch, placeholders in _iter_in_clause_batches(unique_sources):
+                # Safe: ``query_prefix`` comes from the static allow-list above and
+                # ``placeholders`` is strictly a comma-separated sequence of ``?``
+                # parameter markers; all sources are passed as bound parameters.
+                query = f"{query_prefix}{placeholders})"
                 cur = self._conn.execute(query, batch)
                 for row in cur.fetchall():
                     result[str(row[0])] = str(row[1])
@@ -733,9 +724,7 @@ class SQLiteMetadataStore:
 
         def _op() -> dict[str, DocumentRecord]:
             records: dict[str, DocumentRecord] = {}
-            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
-                batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                placeholders = ", ".join("?" * len(batch))
+            for batch, placeholders in _iter_in_clause_batches(unique_ids):
                 # Safe: ``placeholders`` is strictly a comma-separated sequence of
                 # ``?`` parameter markers; all IDs are passed as bound parameters.
                 query = (
@@ -1093,9 +1082,7 @@ class SQLiteMetadataStore:
 
         def _op() -> int:
             total_chunks = 0
-            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
-                batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
-                placeholders = ", ".join("?" * len(batch))
+            for batch, placeholders in _iter_in_clause_batches(unique_ids):
                 # Safe: ``placeholders`` is strictly a comma-separated sequence of
                 # ``?`` parameter markers; all IDs are passed as bound parameters.
                 count_query = (
@@ -1696,6 +1683,20 @@ def validate_collection_name(collection: str) -> None:
             f"collection name {collection!r} contains characters outside the allowed "
             "set (letters, digits, '-', '_', '.')"
         )
+
+
+def _iter_in_clause_batches(
+    values: Sequence[str],
+) -> Iterator[tuple[Sequence[str], str]]:
+    """Yield ``(batch, placeholders)`` chunks bounded by :data:`_SQLITE_IN_CHUNK_SIZE`.
+
+    ``placeholders`` is strictly a comma-separated sequence of ``?`` parameter
+    markers matching ``len(batch)``, safe to interpolate into a SQL ``IN (...)``
+    clause while passing ``batch`` as bound parameters.
+    """
+    for offset in range(0, len(values), _SQLITE_IN_CHUNK_SIZE):
+        batch = values[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+        yield batch, ", ".join("?" * len(batch))
 
 
 def _now_iso() -> str:
