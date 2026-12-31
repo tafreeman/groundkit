@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 from pathlib import Path
 
 import pytest
@@ -402,3 +403,51 @@ class TestBM25FromStore:
 
         assert rebuilt.size == 0
         assert rebuilt.search("anything", top_k=5) == []
+
+    def test_from_store_indexing_does_not_run_on_the_event_loop(
+        self,
+        tmp_path: Path,
+        sample_chunks: list[Chunk],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``from_store`` must dispatch ``index_chunks`` to a worker thread.
+
+        ``BM25Index.index_chunks`` executes O(total_tokens) pure-Python
+        tokenization, term counting, postings construction, and norm
+        calculation. Running it inline inside ``async def from_store`` stalls
+        the single ``grk serve`` event loop during cold opens and post-ingest
+        rebuilds.
+
+        Asserts the thread identity directly (deterministic, not timing-based),
+        mirroring ``test_retrieval.test_bm25_scoring_does_not_run_on_the_event_loop``.
+        """
+        indexing_threads: list[int] = []
+        original = BM25Index.index_chunks
+
+        def _recording_index_chunks(self: BM25Index, chunks: list[Chunk]) -> None:
+            indexing_threads.append(threading.get_ident())
+            original(self, chunks)
+
+        monkeypatch.setattr(BM25Index, "index_chunks", _recording_index_chunks)
+
+        async def _rebuild() -> tuple[int, BM25Index]:
+            store = await SQLiteMetadataStore.open(tmp_path, "col")
+            try:
+                await store.upsert_document(source="doc.md", document_id="doc-1", content_hash="h1")
+                await store.add_chunks(sample_chunks, source="doc.md")
+                loop_thread = threading.get_ident()
+                rebuilt = await BM25Index.from_store(store)
+                return loop_thread, rebuilt
+            finally:
+                await store.close()
+
+        loop_thread, rebuilt = asyncio.run(_rebuild())
+
+        assert rebuilt.size == len(sample_chunks)
+        assert len(indexing_threads) == 1, (
+            f"expected BM25Index.index_chunks to be called once, got {len(indexing_threads)}"
+        )
+        offenders = [t for t in indexing_threads if t == loop_thread]
+        assert not offenders, (
+            f"BM25Index.from_store ran index_chunks on the event loop thread ({loop_thread})"
+        )
