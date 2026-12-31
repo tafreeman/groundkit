@@ -22,6 +22,9 @@ it scored.
   Frontmatter values have to be plain text, numbers or true/false. A file with a list
   or a nested block fails with an error that names the line. In Python, the local
   loaders take `extra_metadata` and a `file_metadata` callback.
+- `grk collections` lists the collections in an index folder. `grk status` shows one
+  collection's counts and embedding model, and `--documents` lists the document ids
+  that `grk delete --document-id` takes.
 - The MCP server now also serves protocol revision 2026-07-28, the current one, over
   stdio and streamable HTTP. Clients that open with the `initialize` handshake
   (revisions 2024-11-05 to 2025-11-25) keep working

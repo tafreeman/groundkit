@@ -166,13 +166,15 @@ The table lists the flags you are most likely to need, and
 | `grk ingest PATH` | Add a file, folder or http(s) URL to a collection. `--dense` also stores embeddings. `--meta KEY=VALUE` tags what you add, and `--frontmatter` reads the tags from Markdown files. |
 | `grk search "QUERY"` | Search a collection. `--mode bm25\|dense\|hybrid`, `--top-k` (1 to 50, default 5), `--json`. |
 | `grk answer "QUESTION"` | Search, then have a chat model write a cited answer. `--rewrite` rewrites the query first. `--judge` adds an advisory check of the answer. |
+| `grk collections` | List the collections in the index folder. `--json`. |
+| `grk status` | Show a collection's document and chunk counts and its embedding model. `--documents` lists each document's id and source. |
 | `grk eval` | Score search quality against a test set. See [Eval harness](#eval-harness). |
 | `grk serve --base-dir DIR` | Start the REST API and MCP-over-HTTP server on `127.0.0.1:8765`. |
 | `grk serve-mcp --base-dir DIR` | Start the MCP server over stdio, for Claude Desktop or Claude Code. |
 
-`ingest`, `search` and `answer` take `--index-dir` (default `.groundkit`) and
-`--collection` (default `default`). `serve` and `serve-mcp` take only
-`--index-dir`, because the caller names the collection in each request, and
+`ingest`, `search`, `answer` and `status` take `--index-dir` (default `.groundkit`) and
+`--collection` (default `default`). `collections` takes only `--index-dir`. So do
+`serve` and `serve-mcp`, because the caller names the collection in each request.
 `eval` takes neither, because it builds its own index from the test documents.
 
 ### Choosing a search mode

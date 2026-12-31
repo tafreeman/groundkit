@@ -1887,3 +1887,67 @@ def test_directory_sweep_still_prunes_deleted_hidden_source_and_vectors(tmp_path
             await store.close()
 
     asyncio.run(run())
+
+
+class _MultiDocLoader:
+    """Custom loader returning multiple documents for a single source."""
+
+    def __init__(self, documents: list[Document]) -> None:
+        self._documents = documents
+
+    @property
+    def supported_extensions(self) -> list[str]:
+        return []
+
+    async def load(self, source: str) -> list[Document]:
+        return list(self._documents)
+
+
+class _FailOnNthChunker:
+    """Delegates to RecursiveChunker until the Nth call, then raises."""
+
+    def __init__(self, fail_on_call: int) -> None:
+        self._inner = RecursiveChunker()
+        self._fail_on_call = fail_on_call
+        self._calls = 0
+
+    def chunk(self, document: Document, **kwargs: Any) -> list[Chunk]:
+        self._calls += 1
+        if self._calls == self._fail_on_call:
+            raise RuntimeError(f"simulated chunk failure on call {self._calls}")
+        return self._inner.chunk(document, **kwargs)
+
+
+def test_index_source_multi_doc_chunking_failure_persists_nothing(tmp_path: Path) -> None:
+    """When a loader yields multiple documents for one source and a later
+    document fails chunking, ``index_source`` must raise ``IngestionError``
+    without persisting any earlier document from that source.
+    """
+    docs = [
+        Document(source="bundle://doc-1", content="First document in the multi-doc source."),
+        Document(source="bundle://doc-2", content="Second document whose chunking fails."),
+    ]
+
+    async def run() -> None:
+        store = await _open(tmp_path)
+        try:
+            vector_store = InMemoryVectorStore()
+            embedder = _CountingEmbedder()
+            indexer = Indexer(
+                store,
+                _MultiDocLoader(docs),
+                chunker=_FailOnNthChunker(fail_on_call=2),
+                embedder=embedder,
+                vector_store=vector_store,
+            )
+            with pytest.raises(IngestionError, match="Chunking failed"):
+                await indexer.index_source("bundle://source")
+
+            assert await store.get_document_sources() == {}
+            assert await store.get_chunks() == []
+            assert await _dense_rows(vector_store) == []
+            assert embedder.embed_calls == 0
+        finally:
+            await store.close()
+
+    asyncio.run(run())

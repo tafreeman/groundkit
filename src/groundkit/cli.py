@@ -91,7 +91,11 @@ from groundkit.evals.runner import MIN_EVAL_TOP_K, run_eval, write_report
 from groundkit.evals.schema import EvalReport, SynthesisReport
 from groundkit.extraction import html_extractor, pdf_extractor
 from groundkit.index.dense import InMemoryVectorStore, LanceDBVectorStore
-from groundkit.index.metadata import SQLiteMetadataStore, collection_store_exists
+from groundkit.index.metadata import (
+    SQLiteMetadataStore,
+    collection_store_exists,
+    list_collections,
+)
 from groundkit.indexer import (
     CollectionDeleteReport,
     DeleteReport,
@@ -144,7 +148,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from groundkit.answer import SearchCallable
-    from groundkit.contracts import SearchResponse
+    from groundkit.contracts import CollectionManifest, SearchResponse
     from groundkit.index.protocols import VectorStoreProtocol
     from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
     from groundkit.retrieval.protocols import RerankerProtocol
@@ -536,6 +540,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     delete.add_argument("--json", action="store_true", help="Emit the delete report as JSON.")
     delete.set_defaults(func=_cmd_delete)
+
+    collections = sub.add_parser(
+        "collections",
+        help="List collections in the local index directory.",
+    )
+    collections.add_argument("--index-dir", default=".groundkit", help="Index directory.")
+    collections.add_argument(
+        "--json", action="store_true", help="Emit the collection list as JSON."
+    )
+    collections.set_defaults(func=_cmd_collections)
+
+    status = sub.add_parser(
+        "status",
+        help="Inspect counts, embedding manifest, and optional document list for a collection.",
+    )
+    status.add_argument("--index-dir", default=".groundkit", help="Index directory.")
+    status.add_argument("--collection", default="default", help="Collection name.")
+    status.add_argument(
+        "--documents",
+        action="store_true",
+        help="List indexed document IDs and their sources.",
+    )
+    status.add_argument("--json", action="store_true", help="Emit the status report as JSON.")
+    status.set_defaults(func=_cmd_status)
 
     return parser
 
@@ -1135,6 +1163,101 @@ def _parse_ingest_metadata(
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from exc
     return parsed
+
+
+async def _cmd_collections(args: argparse.Namespace) -> int:
+    names = await asyncio.to_thread(list_collections, Path(args.index_dir))
+    if args.json:
+        print(json.dumps({"collections": names}, indent=2))
+        return 0
+    if not names:
+        print("no collections")
+        return 0
+    for name in names:
+        print(name)
+    return 0
+
+
+def _print_status(
+    *,
+    collection: str,
+    document_count: int,
+    chunk_count: int,
+    manifest: CollectionManifest | None,
+    generation: int | None,
+    schema_version: int,
+    documents: list[tuple[str, str]] | None,
+) -> None:
+    """Render one ``grk status`` human-readable report."""
+    print(f"collection: {collection}")
+    print(f"documents: {document_count}")
+    print(f"chunks: {chunk_count}")
+    if manifest is None:
+        print("embedding: none (bm25 only)")
+    else:
+        print(
+            f"embedding: provider={manifest.provider} model={manifest.model_name} "
+            f"dimensions={manifest.dimensions} created_at={manifest.created_at}"
+        )
+    print(f"generation: {'none' if generation is None else generation}")
+    print(f"schema_version: {schema_version}")
+    if documents is not None:
+        if not documents:
+            print("indexed documents: none")
+        else:
+            print("indexed documents:")
+            for document_id, source in documents:
+                print(f"  {document_id}  {source}")
+
+
+async def _cmd_status(args: argparse.Namespace) -> int:
+    index_dir = Path(args.index_dir)
+    if not collection_store_exists(index_dir, args.collection):
+        raise ConfigurationError(
+            f"collection {args.collection!r} does not exist in {args.index_dir}. "
+            "Collections are created by `grk ingest`, never by reading one."
+        )
+
+    store = await SQLiteMetadataStore.open(index_dir, args.collection)
+    try:
+        document_count = await store.count_documents()
+        chunk_count = await store.count_chunks()
+        manifest = await store.get_manifest()
+        generation = await store.get_generation()
+        schema_version = store.stored_schema_version
+        documents: list[tuple[str, str]] | None = None
+        if args.documents:
+            sources = await store.get_document_sources()
+            documents = sorted(sources.items(), key=lambda item: (item[1], item[0]))
+    finally:
+        await store.close()
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "collection": args.collection,
+            "document_count": document_count,
+            "chunk_count": chunk_count,
+            "embedding": manifest.model_dump() if manifest is not None else None,
+            "generation": generation,
+            "schema_version": schema_version,
+        }
+        if documents is not None:
+            payload["documents"] = [
+                {"document_id": document_id, "source": source} for document_id, source in documents
+            ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    _print_status(
+        collection=args.collection,
+        document_count=document_count,
+        chunk_count=chunk_count,
+        manifest=manifest,
+        generation=generation,
+        schema_version=schema_version,
+        documents=documents,
+    )
+    return 0
 
 
 def _parse_metadata_filters(raw_filters: list[str] | None) -> dict[str, MetadataFilterValue] | None:

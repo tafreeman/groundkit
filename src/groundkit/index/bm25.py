@@ -16,6 +16,7 @@ tests). Two deliberate changes for groundkit's layering:
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 import logging
 import math
@@ -251,6 +252,22 @@ class BM25Index:
         Cost is O(corpus size); acceptable for v1 and reconsidered if
         rebuild time is ever measured to be a problem.
 
+        :meth:`index_chunks` is dispatched to a worker thread via
+        :func:`asyncio.to_thread`, matching
+        :meth:`~groundkit.retrieval.search.Retriever._bm25_search`: pure-Python
+        tokenization, term counting, postings construction, and norm
+        calculation are O(total tokens) and would otherwise stall the single
+        ``grk serve`` event loop during cold opens and post-ingest rebuilds.
+        Pure-Python indexing still contends for the GIL, so this keeps the
+        event loop turning for concurrent requests rather than reducing total
+        CPU time.
+
+        Because ``index`` is a fresh local instance not shared until
+        ``from_store`` returns, worker-thread mutation has no concurrent
+        readers, and task cancellation leaks no locks or handles
+        (:meth:`~groundkit.runtime.CollectionRuntime.acquire` also shields
+        rebuilds).
+
         Args:
             store: The metadata store to read every persisted chunk from.
             k1: Term-frequency saturation parameter for the new index.
@@ -262,7 +279,7 @@ class BM25Index:
         """
         index = cls(k1=k1, b=b)
         chunks = await store.get_chunks()
-        index.index_chunks(chunks)
+        await asyncio.to_thread(index.index_chunks, chunks)
         return index
 
 

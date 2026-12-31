@@ -226,7 +226,7 @@ class _PreparedDocument:
 
 @dataclass(frozen=True)
 class _PreparedSource:
-    """Outcome of preparing one source inside a directory micro-batch."""
+    """Outcome of preparing one source for single-source or directory indexing."""
 
     documents: list[_PreparedDocument] = field(default_factory=list)
     documents_skipped: int = 0
@@ -1359,7 +1359,12 @@ class Indexer:
         prefetched_hashes: dict[str, str] | None = None,
         prefetched_sources: frozenset[str] | None = None,
     ) -> _PreparedSource:
-        """Load, hash-compare, prune emptied source, and chunk off the event loop."""
+        """Load, hash-compare, prune emptied source, and chunk off the event loop.
+
+        Shared source-preparation pipeline used by both single-source indexing
+        (:meth:`_process`) and directory micro-batch indexing
+        (:meth:`_index_directory_impl`).
+        """
         loader = self._require_loader()
         try:
             documents = await loader.load(source)
@@ -1388,65 +1393,6 @@ class Indexer:
                 stored = await self._store.get_document_hash(doc.source)
             if stored == doc_hash:
                 logger.debug("Unchanged, skipping: %s", doc.source)
-                await self._remove_snapshot(doc.document_id)
-                skipped += 1
-                continue
-
-            try:
-                chunks = await asyncio.to_thread(
-                    self._chunker.chunk, doc, config=self._chunking_config
-                )
-            except Exception as exc:
-                raise IngestionError(
-                    f"Chunking failed for document {doc.document_id}: {exc}"
-                ) from exc
-
-            prepared.append(_PreparedDocument(doc=doc, doc_hash=doc_hash, chunks=chunks))
-        return _PreparedSource(documents=prepared, documents_skipped=skipped)
-
-    async def _process(self, source: str) -> _SourceOutcome:
-        """Load, hash-compare, chunk, embed (dense path), and persist one source.
-
-        When the loader returns no documents for ``source`` (empty or
-        whitespace-only content), any document previously stored for that
-        exact source is deleted via :meth:`_prune_emptied_source` — the
-        ``for doc in documents`` loop below would otherwise never execute,
-        so the stale document and its chunks would remain in the store
-        forever even though the source no longer contains them.
-
-        The fingerprint gate (:func:`_processing_fingerprint`) is also the
-        dense path's re-embed gate: an unchanged document ``continue``s
-        before chunking, so it is never embedded either. Incremental
-        re-embedding is therefore a property of the one existing skip, not a
-        second mechanism that could drift from it — which is also why the
-        fingerprint has to cover chunking settings. A chunk-boundary change
-        that skipped here would have kept the *old* vectors as well, since
-        they are written per chunk.
-
-        Returns:
-            A :class:`_SourceOutcome` tallying this source's documents,
-            chunks, and (dense path only) vectors.
-        """
-        loader = self._require_loader()
-        try:
-            documents = await loader.load(source)
-        except IngestionError:
-            raise
-        except Exception as exc:
-            # Sanitized like IngestionPipeline's twin site: a URL source may
-            # carry a credential the loader never got far enough to refuse.
-            raise IngestionError(f"Loader failed for {sanitize_url(source)!r}: {exc}") from exc
-
-        if not documents:
-            pruned, vectors_deleted = await self._prune_emptied_source(source)
-            return _SourceOutcome(documents_pruned=pruned, vectors_deleted=vectors_deleted)
-
-        indexed = skipped = chunks_written = vectors_written = vectors_deleted = 0
-        for doc in documents:
-            doc_hash = _processing_fingerprint(doc, self._chunker, self._chunking_config)
-            stored = await self._store.get_document_hash(doc.source)
-            if stored == doc_hash:
-                logger.debug("Unchanged, skipping: %s", doc.source)
                 # The loader has already written a snapshot under this
                 # document's throwaway id (Document.document_id is a fresh
                 # uuid4 per load), while the stored document keeps its own --
@@ -1466,15 +1412,50 @@ class Indexer:
                     f"Chunking failed for document {doc.document_id}: {exc}"
                 ) from exc
 
-            written, deleted = await self._persist_document(doc, doc_hash, chunks)
+            prepared.append(_PreparedDocument(doc=doc, doc_hash=doc_hash, chunks=chunks))
+        return _PreparedSource(documents=prepared, documents_skipped=skipped)
+
+    async def _process(self, source: str) -> _SourceOutcome:
+        """Load, hash-compare, chunk, embed (dense path), and persist one source.
+
+        Delegates source preparation (loading, empty-source pruning,
+        fingerprint gating, snapshot cleanup, and off-thread chunking) to
+        :meth:`_prepare_source`, then persists every prepared document via
+        :meth:`_persist_document`.
+
+        When the loader returns no documents for ``source`` (empty or
+        whitespace-only content), any document previously stored for that
+        exact source is deleted via :meth:`_prune_emptied_source` — otherwise
+        the stale document and its chunks would remain in the store forever
+        even though the source no longer contains them.
+
+        The fingerprint gate (:func:`_processing_fingerprint`) is also the
+        dense path's re-embed gate: an unchanged document is skipped before
+        chunking, so it is never embedded either. Incremental re-embedding is
+        therefore a property of the one existing skip, not a second mechanism
+        that could drift from it — which is also why the fingerprint has to
+        cover chunking settings. A chunk-boundary change that skipped here
+        would have kept the *old* vectors as well, since they are written per
+        chunk.
+
+        Returns:
+            A :class:`_SourceOutcome` tallying this source's documents,
+            chunks, and (dense path only) vectors.
+        """
+        prepared = await self._prepare_source(source)
+        indexed = chunks_written = vectors_written = 0
+        vectors_deleted = prepared.vectors_deleted
+        for item in prepared.documents:
+            written, deleted = await self._persist_document(item.doc, item.doc_hash, item.chunks)
             indexed += 1
-            chunks_written += len(chunks)
+            chunks_written += len(item.chunks)
             vectors_written += written
             vectors_deleted += deleted
         return _SourceOutcome(
             documents_indexed=indexed,
-            documents_skipped=skipped,
+            documents_skipped=prepared.documents_skipped,
             chunks_written=chunks_written,
+            documents_pruned=prepared.documents_pruned,
             vectors_written=vectors_written,
             vectors_deleted=vectors_deleted,
         )
