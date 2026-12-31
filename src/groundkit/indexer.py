@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -1691,7 +1692,11 @@ def _processing_fingerprint(
       leave the text identical, and a skip would then keep the old identity
       stored, which ``resolve_citation`` refuses (ADR-0016 decision 2).
       Documents with no extractor add nothing, so their digests are the same
-      as before this input existed and they are not re-embedded.
+      as before this input existed and they are not re-embedded;
+    - the canonical JSON of ``document.metadata``, so changing custom tags
+      (``--meta``, ``extra_metadata``, ``file_metadata``) or Markdown
+      frontmatter invalidates the incremental skip cache and updates stored
+      chunk metadata.
 
     The consequence on an existing collection is one full re-index the
     first time this runs — the stored hashes were computed the old way, so
@@ -1718,6 +1723,14 @@ def _processing_fingerprint(
     ]
     if document.extractor is not None:
         parts.append(document.extractor.encode())
+    if document.metadata:
+        canonical_metadata = json.dumps(
+            document.metadata,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        parts.append(canonical_metadata.encode())
     hasher = hashlib.sha256()
     for part in parts:
         hasher.update(part)

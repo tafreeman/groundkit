@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -54,7 +55,8 @@ import httpx
 
 from groundkit import extraction, snapshots
 from groundkit.contracts import Document
-from groundkit.errors import IngestionError
+from groundkit.errors import ConfigurationError, IngestionError
+from groundkit.utils.metadata import MetadataFilterValue, validate_custom_metadata
 from groundkit.utils.path_safety import (
     O_BINARY,
     O_NOFOLLOW,
@@ -258,9 +260,19 @@ class UrlLoader:
         max_bytes: int = DEFAULT_MAX_BYTES,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         client: httpx.AsyncClient | None = None,
+        extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
+        if extra_metadata is not None:
+            try:
+                self._extra_metadata: dict[str, MetadataFilterValue] = validate_custom_metadata(
+                    extra_metadata, context="extra_metadata"
+                )
+            except ValueError as exc:
+                raise ConfigurationError(str(exc)) from exc
+        else:
+            self._extra_metadata = {}
         self._snapshot_dir = snapshot_dir.resolve()
         self._max_bytes = max_bytes
         self._timeout_seconds = timeout_seconds
@@ -356,11 +368,16 @@ class UrlLoader:
                 "refusing to index it, and any copy already stored is kept"
             )
 
+        metadata: dict[str, MetadataFilterValue] = (
+            {"content_type": content_type} if content_type else {}
+        )
+        if self._extra_metadata:
+            metadata.update(self._extra_metadata)
         document = Document(
             source=source,
             content=text,
             source_class="snapshot",
-            metadata={"content_type": content_type} if content_type else {},
+            metadata=metadata,
         )
         # Dispatched rather than called inline: the snapshot is content-sized
         # (up to ``max_bytes``), and every other content-sized read or write in
