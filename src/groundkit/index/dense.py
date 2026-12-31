@@ -120,6 +120,23 @@ _DISTANCE_METRIC: Final[str] = "cosine"
 #: Fixed vector column name across the schema, row construction, and query.
 _VECTOR_COLUMN: Final[str] = "vector"
 
+#: Columns projected by :meth:`LanceDBVectorStore._build_query`.
+#: Omits :data:`_VECTOR_COLUMN` so ``.to_list()`` never deserializes stored
+#: embeddings that downstream filtering and :func:`_chunk_from_row` discard.
+#: ``_distance`` is listed explicitly because LanceDB 0.42 deprecates implicit
+#: auto-projection when ``.select()`` is used. Keep in sync with
+#: :func:`_build_schema` and :func:`_chunk_from_row`.
+_SEARCH_PROJECTION_COLUMNS: Final[tuple[str, ...]] = (
+    "chunk_id",
+    "document_id",
+    "chunk_index",
+    "content",
+    "start_offset",
+    "end_offset",
+    "metadata",
+    "_distance",
+)
+
 #: Default LanceDB table name when a caller doesn't pick one.
 _DEFAULT_TABLE_NAME: Final[str] = "chunks"
 
@@ -734,6 +751,7 @@ class LanceDBVectorStore:
         query = (
             self._table.search(query_embedding, vector_column_name=_VECTOR_COLUMN)
             .metric(_DISTANCE_METRIC)
+            .select(list(_SEARCH_PROJECTION_COLUMNS))
             .limit(limit)
         )
         if exhaustive:
