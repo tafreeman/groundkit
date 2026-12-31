@@ -339,6 +339,18 @@ class TestProcessingFingerprintMetadata:
             doc_c, chunker, None
         )
 
+    def test_loader_file_fields_leave_the_fingerprint_alone_until_overridden(self) -> None:
+        chunker = RecursiveChunker()
+
+        def _print(**metadata: Any) -> str:
+            doc = Document(source="docs/a.md", content="hello", metadata=metadata)
+            return _processing_fingerprint(doc, chunker, None)
+
+        loaded = {"file_name": "a.md", "file_extension": ".md"}
+        assert _print(**loaded) == _print()
+        assert _print(**loaded | {"file_name": "other.md"}) != _print()
+        assert _print(**loaded, team="infra") != _print()
+
     def test_indexer_reindexes_unchanged_file_when_metadata_changes(self, tmp_path: Path) -> None:
         doc_file = tmp_path / "doc.md"
         doc_file.write_text("Database failover steps for primary outage.", encoding="utf-8")
@@ -503,6 +515,8 @@ class TestCliIngestMetadataAndFrontmatter:
                     idx,
                     "--filter",
                     "category=runbook",
+                    "--filter",
+                    "version=2",
                     "--filter",
                     "env=prod",
                     "--json",

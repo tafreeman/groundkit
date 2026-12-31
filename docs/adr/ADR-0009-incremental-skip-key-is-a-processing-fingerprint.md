@@ -158,3 +158,17 @@ identical the old chunks and vectors are still correct, so a metadata-only write
 would avoid the re-embed. It needs a new `MetadataStoreProtocol` method, which
 every implementer would have to add. Revisit if re-embedding after an upgrade
 proves expensive.
+
+## Amendment (2026-12-30): custom metadata is a fifth input
+
+`grk ingest` can now attach tags with `--meta` and read Markdown frontmatter. Both end
+up on the stored chunks, so a changed tag on an unchanged file has to rewrite them.
+None of the four inputs would notice.
+
+**Custom metadata joins the fingerprint as canonical JSON.** The `file_name` and
+`file_extension` that a local loader fills in are left out while they still match the
+source path, because the path already decides them.
+
+**Cost.** A local file with no custom metadata keeps its digest and is not re-embedded.
+A URL document carries its `content_type`, so it is rewritten once on its next ingest,
+and so is any document from a custom loader that sets metadata of its own.
