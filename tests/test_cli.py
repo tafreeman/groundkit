@@ -2874,3 +2874,204 @@ def test_status_missing_collection_and_case_alias_fail_closed(
     assert "error:" in err
     assert "letter case" in err
     assert _tree(idx) == before
+
+
+def test_ingest_help_documents_chunking_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        _build_parser().parse_args(["ingest", "--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--chunk-size" in help_text
+    assert "--chunk-overlap" in help_text
+    assert "--chunk-strategy" in help_text
+    for choice in ("recursive", "markdown", "auto"):
+        assert choice in help_text
+
+
+@pytest.mark.parametrize(
+    "bad_flags",
+    [
+        ["--chunk-size", "0"],
+        ["--chunk-overlap", "-1"],
+        ["--chunk-size", "100", "--chunk-overlap", "100"],
+        ["--chunk-size", "32"],
+    ],
+)
+def test_ingest_invalid_chunking_flags_fail_closed(
+    bad_flags: list[str],
+    corpus: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    idx = tmp_path / "idx"
+    assert main(["ingest", str(corpus), "--index-dir", str(idx), *bad_flags]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error:")
+    assert len(err.strip().splitlines()) == 1
+    assert not idx.exists()
+
+
+def test_ingest_markdown_and_auto_strategies_and_reindexing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_text(
+        "# Guide\n\nOverview text.\n\n## Install\n\nInstall groundkit.\n",
+        encoding="utf-8",
+    )
+    (docs / "plain.txt").write_text("# Plain Title\n\nPlain text body.\n", encoding="utf-8")
+    idx = tmp_path / "idx"
+
+    # 1. Default ingest (recursive, 512/64)
+    assert main(["ingest", str(docs), "--index-dir", str(idx)]) == 0
+    assert "2 indexed" in capsys.readouterr().out
+
+    # 2. Re-ingest with default flags skips unchanged documents
+    assert main(["ingest", str(docs), "--index-dir", str(idx)]) == 0
+    out = capsys.readouterr().out
+    assert "2 unchanged" in out
+    assert "0 indexed" in out
+
+    # 3. Changing --chunk-size triggers re-indexing via _processing_fingerprint
+    assert main(["ingest", str(docs), "--index-dir", str(idx), "--chunk-size", "256"]) == 0
+    out = capsys.readouterr().out
+    assert "2 indexed" in out
+    assert "0 unchanged" in out
+
+    # 4. Changing --chunk-overlap triggers re-indexing
+    assert (
+        main(
+            [
+                "ingest",
+                str(docs),
+                "--index-dir",
+                str(idx),
+                "--chunk-size",
+                "256",
+                "--chunk-overlap",
+                "32",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "2 indexed" in out
+
+    # 5. Switching to --chunk-strategy auto routes .md to Markdown and .txt to Recursive
+    assert (
+        main(
+            [
+                "ingest",
+                str(docs),
+                "--index-dir",
+                str(idx),
+                "--chunk-strategy",
+                "auto",
+                "--chunk-size",
+                "256",
+                "--chunk-overlap",
+                "32",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "2 indexed" in out
+
+    async def _load_chunks() -> dict[str, list[dict[str, Any]]]:
+        store = await SQLiteMetadataStore.open(idx, "default")
+        try:
+            by_name: dict[str, list[dict[str, Any]]] = {}
+            for chunk in await store.get_chunks():
+                name = Path(chunk.metadata["source"]).name
+                by_name.setdefault(name, []).append(chunk.metadata)
+            return by_name
+        finally:
+            await store.close()
+
+    by_name = asyncio.run(_load_chunks())
+    assert any(m.get("heading_path") == "Guide > Install" for m in by_name["guide.md"])
+    assert all("heading_path" not in m for m in by_name["plain.txt"])
+
+    # 6. Switching to --chunk-strategy markdown triggers re-indexing and splits .txt by headings
+    assert (
+        main(
+            [
+                "ingest",
+                str(docs),
+                "--index-dir",
+                str(idx),
+                "--chunk-strategy",
+                "markdown",
+                "--chunk-size",
+                "256",
+                "--chunk-overlap",
+                "32",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "2 indexed" in out
+
+    by_name_md = asyncio.run(_load_chunks())
+    assert any(m.get("heading_path") == "Plain Title" for m in by_name_md["plain.txt"])
+
+    # 7. Citation resolution succeeds on Markdown-chunked search results
+    from groundkit.contracts import Citation
+    from groundkit.retrieval.citations import resolve_citation
+
+    assert main(["search", "Install groundkit", "--index-dir", str(idx), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total_results"] >= 1
+    first = payload["results"][0]
+    citation = Citation.model_validate(first["citation"])
+    resolved = asyncio.run(resolve_citation(citation, docs))
+    assert resolved == first["content"]
+
+
+def test_ingest_url_forwards_chunking_flags_to_indexer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from groundkit.indexer import IndexReport
+    from groundkit.ingestion.chunking import MarkdownChunker
+
+    captured: dict[str, Any] = {}
+
+    class _CapturingIndexer:
+        def __init__(self, store: Any, loader: Any, **kwargs: Any) -> None:
+            captured["chunker"] = kwargs.get("chunker")
+            captured["chunking_config"] = kwargs.get("chunking_config")
+
+        async def index_source(self, source: str) -> IndexReport:
+            captured["source"] = source
+            return IndexReport(
+                files_seen=1, documents_indexed=1, documents_skipped=0, chunks_written=1
+            )
+
+    monkeypatch.setattr("groundkit.cli.Indexer", _CapturingIndexer)
+
+    idx = tmp_path / "idx"
+    assert (
+        main(
+            [
+                "ingest",
+                "https://example.com/guide.md",
+                "--index-dir",
+                str(idx),
+                "--chunk-strategy",
+                "markdown",
+                "--chunk-size",
+                "1024",
+                "--chunk-overlap",
+                "128",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert isinstance(captured["chunker"], MarkdownChunker)
+    assert captured["chunking_config"].chunk_size == 1024
+    assert captured["chunking_config"].chunk_overlap == 128
+    assert captured["source"] == "https://example.com/guide.md"

@@ -74,8 +74,10 @@ from groundkit.config import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_CHAT_TIMEOUT_SECONDS,
     ChatConfig,
+    ChunkingConfig,
     RetrievalConfig,
     resolve_chat_config,
+    resolve_chunking_config,
 )
 from groundkit.contracts import Citation
 from groundkit.errors import ConfigurationError, EvalError, GroundkitError, RetrievalError
@@ -103,6 +105,7 @@ from groundkit.indexer import (
     IndexReport,
     delete_collection,
 )
+from groundkit.ingestion.chunking import AutoChunker, MarkdownChunker, RecursiveChunker
 from groundkit.ingestion.loaders import (
     HTML_EXTENSIONS,
     PDF_EXTENSIONS,
@@ -150,6 +153,7 @@ if TYPE_CHECKING:
     from groundkit.answer import SearchCallable
     from groundkit.contracts import CollectionManifest, SearchResponse
     from groundkit.index.protocols import VectorStoreProtocol
+    from groundkit.ingestion.protocols import ChunkerProtocol
     from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
     from groundkit.retrieval.protocols import RerankerProtocol
     from groundkit.retrieval.search import SearchMode
@@ -253,6 +257,28 @@ def _build_parser() -> argparse.ArgumentParser:
             "Extract flat scalar YAML frontmatter fields from leading '---' blocks "
             "in Markdown (.md, .markdown) files into chunk metadata without stripping "
             "file bytes."
+        ),
+    )
+    ingest.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Target chunk size in characters (default: 512).",
+    )
+    ingest.add_argument(
+        "--chunk-overlap",
+        type=int,
+        default=None,
+        help="Overlap between consecutive chunks in characters (default: 64).",
+    )
+    ingest.add_argument(
+        "--chunk-strategy",
+        choices=["recursive", "markdown", "auto"],
+        default="recursive",
+        help=(
+            "Chunking strategy: 'recursive' (default, character separator cascade), "
+            "'markdown' (ATX heading and fenced code block splitting), or 'auto' "
+            "(Markdown splitting for .md/.markdown files, recursive for all others)."
         ),
     )
     ingest.add_argument(
@@ -920,6 +946,28 @@ def _format_ingest_report(report: IndexReport, *, dense: bool) -> str:
     return line
 
 
+def _resolve_chunking(args: argparse.Namespace) -> tuple[ChunkerProtocol, ChunkingConfig]:
+    """Resolve ``--chunk-strategy``, ``--chunk-size``, and ``--chunk-overlap``."""
+    chunking_config = resolve_chunking_config(
+        chunk_size=args.chunk_size,
+        chunk_overlap=args.chunk_overlap,
+    )
+    strategy = args.chunk_strategy
+    chunker: ChunkerProtocol
+    if strategy == "recursive":
+        chunker = RecursiveChunker()
+    elif strategy == "markdown":
+        chunker = MarkdownChunker()
+    elif strategy == "auto":
+        chunker = AutoChunker()
+    else:
+        raise ConfigurationError(
+            f"unsupported --chunk-strategy {strategy!r}; "
+            "expected 'recursive', 'markdown', or 'auto'"
+        )
+    return chunker, chunking_config
+
+
 async def _cmd_ingest(args: argparse.Namespace) -> int:
     if not args.dense and embed_flags_supplied(args):
         raise ConfigurationError(
@@ -927,6 +975,7 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
             "--dense; without --dense there is no dense path for them to configure"
         )
 
+    chunker, chunking_config = _resolve_chunking(args)
     extra_metadata = _parse_ingest_metadata(args.meta)
 
     source = args.path
@@ -944,7 +993,13 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
             raise ConfigurationError(
                 "--frontmatter is only supported for local Markdown files, not URL sources"
             )
-        return await _cmd_ingest_url(args, source, extra_metadata=extra_metadata)
+        return await _cmd_ingest_url(
+            args,
+            source,
+            chunker=chunker,
+            chunking_config=chunking_config,
+            extra_metadata=extra_metadata,
+        )
 
     path = Path(source)
     if args.base_dir is not None:
@@ -973,6 +1028,8 @@ async def _cmd_ingest(args: argparse.Namespace) -> int:
         indexer = Indexer(
             store,
             loader,
+            chunker=chunker,
+            chunking_config=chunking_config,
             embedder=embedder,
             vector_store=vector_store,
             collection=args.collection,
@@ -1030,6 +1087,8 @@ async def _cmd_ingest_url(
     args: argparse.Namespace,
     source: str,
     *,
+    chunker: ChunkerProtocol | None = None,
+    chunking_config: ChunkingConfig | None = None,
     extra_metadata: Mapping[str, MetadataFilterValue] | None = None,
 ) -> int:
     """Ingest one URL as a ``source_class="snapshot"`` document (ADR-0016 decision 4).
@@ -1057,6 +1116,8 @@ async def _cmd_ingest_url(
         indexer = Indexer(
             store,
             UrlLoader(snapshot_dir, extra_metadata=extra_metadata),
+            chunker=chunker,
+            chunking_config=chunking_config,
             embedder=embedder,
             vector_store=vector_store,
             collection=args.collection,

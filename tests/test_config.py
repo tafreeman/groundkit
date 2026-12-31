@@ -14,6 +14,7 @@ from groundkit.config import (
     IndexConfig,
     RetrievalConfig,
     resolve_chat_config,
+    resolve_chunking_config,
     resolve_embedding_config,
 )
 from groundkit.errors import ConfigurationError
@@ -27,6 +28,53 @@ class TestChunkingConfig:
     def test_unknown_keys_fail_closed(self) -> None:
         with pytest.raises(ValidationError):
             ChunkingConfig(chunk_sizes=512)  # type: ignore[call-arg]
+
+
+class TestResolveChunkingConfig:
+    def test_all_none_gives_defaults(self) -> None:
+        resolved = resolve_chunking_config(chunk_size=None, chunk_overlap=None)
+        assert resolved == ChunkingConfig()
+
+    def test_chunk_size_override(self) -> None:
+        resolved = resolve_chunking_config(chunk_size=1024, chunk_overlap=None)
+        defaults = ChunkingConfig()
+        assert resolved.chunk_size == 1024
+        assert resolved.chunk_overlap == defaults.chunk_overlap
+        assert resolved.separators == defaults.separators
+
+    def test_chunk_overlap_override(self) -> None:
+        resolved = resolve_chunking_config(chunk_size=None, chunk_overlap=128)
+        defaults = ChunkingConfig()
+        assert resolved.chunk_size == defaults.chunk_size
+        assert resolved.chunk_overlap == 128
+
+    def test_both_overrides_and_separators(self) -> None:
+        resolved = resolve_chunking_config(
+            chunk_size=800, chunk_overlap=80, separators=["\n\n", "\n", ""]
+        )
+        assert resolved == ChunkingConfig(
+            chunk_size=800, chunk_overlap=80, separators=["\n\n", "\n", ""]
+        )
+
+    def test_invalid_chunk_size_translates_to_configuration_error(self) -> None:
+        with pytest.raises(ConfigurationError, match="chunk_size") as excinfo:
+            resolve_chunking_config(chunk_size=0, chunk_overlap=None)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_negative_chunk_overlap_translates_to_configuration_error(self) -> None:
+        with pytest.raises(ConfigurationError, match="chunk_overlap") as excinfo:
+            resolve_chunking_config(chunk_size=512, chunk_overlap=-1)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_overlap_gte_size_translates_to_configuration_error(self) -> None:
+        with pytest.raises(ConfigurationError, match="chunk_overlap") as excinfo:
+            resolve_chunking_config(chunk_size=128, chunk_overlap=128)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_small_chunk_size_with_default_overlap_fails_closed(self) -> None:
+        with pytest.raises(ConfigurationError, match="chunk_overlap") as excinfo:
+            resolve_chunking_config(chunk_size=32, chunk_overlap=None)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
 
 class TestEmbeddingConfig:

@@ -23,7 +23,9 @@ progress is guaranteed regardless of overlap.
 
 from __future__ import annotations
 
-from typing import Any
+import re
+from dataclasses import dataclass
+from typing import Any, Final
 
 from pydantic import ValidationError
 
@@ -35,6 +37,14 @@ from groundkit.errors import ChunkingError
 #: even if ``chunk_size - overlap`` would otherwise be <= 0 — this is what
 #: makes the fallback's progress strictly monotonic (ADR-0001 hazard 1).
 _MIN_HARD_SPLIT_STEP: int = 1
+
+#: File extensions routed to :class:`MarkdownChunker` by :class:`AutoChunker`.
+MARKDOWN_EXTENSIONS: Final[tuple[str, ...]] = (".md", ".markdown")
+
+_ATX_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+_ATX_CLOSING_HASHES_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+#+[ \t]*$")
+_BACKTICK_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+_TILDE_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(~{3,}).*$")
 
 
 class RecursiveChunker:
@@ -347,3 +357,313 @@ class RecursiveChunker:
                 break
             pos += step
         return spans
+
+
+@dataclass(frozen=True)
+class _MarkdownBlock:
+    """A contiguous character span inside a Markdown section."""
+
+    start: int
+    end: int
+    is_code: bool
+
+
+@dataclass(frozen=True)
+class _MarkdownSection:
+    """One heading-delimited section parsed from a Markdown document."""
+
+    start: int
+    end: int
+    heading_stack: tuple[tuple[int, str], ...]
+    blocks: tuple[_MarkdownBlock, ...]
+
+
+def _match_fence_open(line: str) -> tuple[str, int] | None:
+    """Return ``(fence_char, fence_len)`` if *line* opens a fenced code block."""
+    match = _BACKTICK_FENCE_OPEN_RE.match(line)
+    if match is not None:
+        fence = match.group(1)
+        return ("`", len(fence))
+    match = _TILDE_FENCE_OPEN_RE.match(line)
+    if match is not None:
+        fence = match.group(1)
+        return ("~", len(fence))
+    return None
+
+
+def _is_fence_close(line: str, fence_char: str, min_len: int) -> bool:
+    """Return ``True`` if *line* closes an active fenced code block."""
+    idx = 0
+    while idx < len(line) and idx < 3 and line[idx] == " ":
+        idx += 1
+    fence_start = idx
+    while idx < len(line) and line[idx] == fence_char:
+        idx += 1
+    if idx - fence_start < min_len:
+        return False
+    return line[idx:].strip(" \t") == ""
+
+
+def _match_atx_heading(line: str) -> tuple[int, str] | None:
+    """Return ``(level, title)`` if *line* is an ATX heading (``#``..``######``)."""
+    match = _ATX_HEADING_RE.match(line)
+    if match is None:
+        return None
+    level = len(match.group(1))
+    raw_title = match.group(2) or ""
+    if not raw_title or all(ch == "#" for ch in raw_title):
+        return (level, "")
+    title = _ATX_CLOSING_HASHES_RE.sub("", raw_title).strip(" \t")
+    return (level, title)
+
+
+def _trim_line_breaks(text: str, start: int, end: int) -> tuple[int, int]:
+    """Trim leading and trailing ``\\r``/``\\n`` from ``[start, end)``."""
+    while start < end and text[start] in "\r\n":
+        start += 1
+    while end > start and text[end - 1] in "\r\n":
+        end -= 1
+    return start, end
+
+
+def _parse_markdown_sections(text: str) -> list[_MarkdownSection]:
+    """Parse ATX headings and fenced code blocks in a single line-offset pass.
+
+    Never modifies *text*: every returned section and block carries exact
+    character offsets into *text* for both LF and CRLF line endings.
+    """
+    sections: list[_MarkdownSection] = []
+    heading_stack: list[tuple[int, str]] = []
+
+    section_start: int | None = None
+    section_stack: tuple[tuple[int, str], ...] = ()
+    section_blocks: list[_MarkdownBlock] = []
+
+    prose_start: int | None = None
+    prose_end: int = 0
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_start = 0
+
+    def _close_prose() -> None:
+        nonlocal prose_start
+        if prose_start is not None:
+            section_blocks.append(_MarkdownBlock(prose_start, prose_end, is_code=False))
+            prose_start = None
+
+    def _flush_section(end_offset: int) -> None:
+        nonlocal section_start, section_blocks
+        _close_prose()
+        if section_start is not None and end_offset > section_start:
+            sections.append(
+                _MarkdownSection(
+                    start=section_start,
+                    end=end_offset,
+                    heading_stack=section_stack,
+                    blocks=tuple(section_blocks),
+                )
+            )
+        section_start = None
+        section_blocks = []
+
+    pos = 0
+    for raw_line in text.splitlines(keepends=True):
+        line_start = pos
+        line_end = pos + len(raw_line)
+        pos = line_end
+        line = raw_line.rstrip("\r\n")
+
+        if in_fence:
+            if _is_fence_close(line, fence_char, fence_len):
+                section_blocks.append(_MarkdownBlock(fence_start, line_end, is_code=True))
+                in_fence = False
+            continue
+
+        fence_open = _match_fence_open(line)
+        if fence_open is not None:
+            if section_start is None:
+                section_start = line_start
+                section_stack = tuple(heading_stack)
+            _close_prose()
+            in_fence = True
+            fence_char, fence_len = fence_open
+            fence_start = line_start
+            continue
+
+        heading = _match_atx_heading(line)
+        if heading is not None:
+            _flush_section(line_start)
+            level, title = heading
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, title))
+            section_start = line_start
+            section_stack = tuple(heading_stack)
+            prose_start = line_start
+            prose_end = line_end
+            continue
+
+        if section_start is None:
+            section_start = line_start
+            section_stack = tuple(heading_stack)
+        if prose_start is None:
+            prose_start = line_start
+        prose_end = line_end
+
+    if in_fence:
+        section_blocks.append(_MarkdownBlock(fence_start, len(text), is_code=True))
+    _flush_section(len(text))
+    return sections
+
+
+class MarkdownChunker:
+    """Zero-dependency, offset-preserving Markdown chunker.
+
+    Splits Markdown documents at ATX heading boundaries (``#`` through
+    ``######``), keeps fenced code blocks (```` ``` ```` and ``~~~``) intact
+    as atomic spans unless a single block exceeds ``config.chunk_size``, and
+    delegates oversized sections or oversized code blocks to
+    :class:`RecursiveChunker`.
+
+    Each emitted chunk records the active heading hierarchy in its metadata
+    (``heading_level`` and ``heading_path``) without mutating
+    ``document.content`` or clobbering ``metadata["source"]``.
+
+    Satisfies :class:`~groundkit.ingestion.protocols.ChunkerProtocol`.
+    """
+
+    def __init__(self) -> None:
+        self._recursive = RecursiveChunker()
+
+    def chunk(self, document: Document, **kwargs: Any) -> list[Chunk]:
+        """Split *document* into heading-aware, offset-addressed chunks.
+
+        Args:
+            document: Source Markdown document to split.
+            **kwargs: Accepts an optional ``config`` keyword — a
+                :class:`ChunkingConfig` (defaults are used when omitted or
+                ``None``).
+
+        Returns:
+            Ordered list of :class:`Chunk` objects, ``chunk_index`` sequential
+            from 0. Every chunk's ``content`` is exactly
+            ``document.content[chunk.start_offset:chunk.end_offset]``.
+
+        Raises:
+            ChunkingError: If ``config`` is not a :class:`ChunkingConfig` or a
+                computed chunk violates :class:`Chunk` invariants.
+        """
+        cfg = RecursiveChunker._resolve_config(kwargs)
+        text = document.content
+        sections = _parse_markdown_sections(text)
+
+        chunks: list[Chunk] = []
+        chunk_idx = 0
+        for section in sections:
+            spans = self._split_section(text, section, cfg)
+            for start, end in spans:
+                chunk_metadata: dict[str, Any] = {**document.metadata}
+                if section.heading_stack:
+                    chunk_metadata["heading_level"] = section.heading_stack[-1][0]
+                    path_parts = [title for _, title in section.heading_stack if title]
+                    if path_parts:
+                        chunk_metadata["heading_path"] = " > ".join(path_parts)
+                # `source` is seeded LAST so it always wins a key collision (GK-004).
+                chunk_metadata["source"] = document.source
+                try:
+                    chunks.append(
+                        Chunk(
+                            document_id=document.document_id,
+                            chunk_index=chunk_idx,
+                            content=text[start:end],
+                            start_offset=start,
+                            end_offset=end,
+                            metadata=chunk_metadata,
+                        )
+                    )
+                except ValidationError as exc:
+                    raise ChunkingError(
+                        f"Invalid chunk span [{start}:{end}] for document "
+                        f"{document.document_id}: {exc}"
+                    ) from exc
+                chunk_idx += 1
+        return chunks
+
+    def _split_section(
+        self,
+        text: str,
+        section: _MarkdownSection,
+        cfg: ChunkingConfig,
+    ) -> list[tuple[int, int]]:
+        """Return offset spans for one Markdown section respecting atomic code blocks."""
+        sec_start, sec_end = _trim_line_breaks(text, section.start, section.end)
+        if sec_end <= sec_start or not text[sec_start:sec_end].strip():
+            return []
+        if sec_end - sec_start <= cfg.chunk_size:
+            return [(sec_start, sec_end)]
+
+        has_code = any(block.is_code for block in section.blocks)
+        if not has_code:
+            return self._recursive._split_range(
+                text, sec_start, sec_end, cfg.separators, cfg.chunk_size, cfg.chunk_overlap
+            )
+
+        spans: list[tuple[int, int]] = []
+        acc_start: int | None = None
+        acc_end: int = 0
+
+        def _flush_acc() -> None:
+            nonlocal acc_start
+            if acc_start is not None:
+                if text[acc_start:acc_end].strip():
+                    spans.append((acc_start, acc_end))
+                acc_start = None
+
+        for block in section.blocks:
+            b_start, b_end = _trim_line_breaks(text, block.start, block.end)
+            if b_end <= b_start or not text[b_start:b_end].strip():
+                continue
+
+            if acc_start is not None:
+                if b_end - acc_start <= cfg.chunk_size:
+                    acc_end = b_end
+                    continue
+                _flush_acc()
+
+            if b_end - b_start <= cfg.chunk_size:
+                acc_start = b_start
+                acc_end = b_end
+            else:
+                spans.extend(
+                    self._recursive._split_range(
+                        text, b_start, b_end, cfg.separators, cfg.chunk_size, cfg.chunk_overlap
+                    )
+                )
+
+        _flush_acc()
+        return spans
+
+
+class AutoChunker:
+    """Route Markdown documents to :class:`MarkdownChunker` and others to :class:`RecursiveChunker`.
+
+    Inspection uses ``document.metadata.get("file_extension")`` (case-insensitive
+    match against :data:`MARKDOWN_EXTENSIONS`). Distinct type identity ensures
+    ADR-0009 processing fingerprints distinguish ``auto``, ``markdown``, and
+    ``recursive`` strategies.
+
+    Satisfies :class:`~groundkit.ingestion.protocols.ChunkerProtocol`.
+    """
+
+    def __init__(self) -> None:
+        self._markdown = MarkdownChunker()
+        self._recursive = RecursiveChunker()
+
+    def chunk(self, document: Document, **kwargs: Any) -> list[Chunk]:
+        """Split *document* using Markdown or recursive chunking based on ``file_extension``."""
+        ext = document.metadata.get("file_extension")
+        if isinstance(ext, str) and ext.lower() in MARKDOWN_EXTENSIONS:
+            return self._markdown.chunk(document, **kwargs)
+        return self._recursive.chunk(document, **kwargs)

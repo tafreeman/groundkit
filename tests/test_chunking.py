@@ -12,7 +12,7 @@ import pytest
 from groundkit.config import ChunkingConfig
 from groundkit.contracts import Chunk, Document
 from groundkit.errors import ChunkingError
-from groundkit.ingestion.chunking import RecursiveChunker
+from groundkit.ingestion.chunking import AutoChunker, MarkdownChunker, RecursiveChunker
 from groundkit.ingestion.protocols import ChunkerProtocol
 
 #: Timeout for the hard-split regression test — a regression to the ADR-0001
@@ -561,3 +561,221 @@ class TestBlankPrefixIsDroppedNotPromoted:
 
         assert chunks[0].content != heading
         assert heading in chunks[0].content
+
+
+class TestMarkdownChunker:
+    def test_conforms_to_chunker_protocol(self) -> None:
+        assert isinstance(MarkdownChunker(), ChunkerProtocol)
+
+    def test_splits_at_atx_headings_and_records_hierarchy(self) -> None:
+        content = (
+            "Intro preamble before headings.\n\n"
+            "# Guide\n\n"
+            "Top-level overview.\n\n"
+            "## Install ##\n\n"
+            "Run pip install groundkit.\n\n"
+            "### Linux\n\n"
+            "Linux details.\n\n"
+            "## Usage\n\n"
+            "Run grk ingest.\n"
+        )
+        doc = Document(source="guide.md", content=content, metadata={"team": "docs"})
+        cfg = ChunkingConfig(chunk_size=512, chunk_overlap=64)
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+        assert len(chunks) == 5
+
+        assert "heading_path" not in chunks[0].metadata
+        assert "heading_level" not in chunks[0].metadata
+        assert chunks[0].content == "Intro preamble before headings."
+
+        assert chunks[1].metadata["heading_path"] == "Guide"
+        assert chunks[1].metadata["heading_level"] == 1
+        assert chunks[1].metadata["team"] == "docs"
+        assert chunks[1].metadata["source"] == "guide.md"
+
+        assert chunks[2].metadata["heading_path"] == "Guide > Install"
+        assert chunks[2].metadata["heading_level"] == 2
+
+        assert chunks[3].metadata["heading_path"] == "Guide > Install > Linux"
+        assert chunks[3].metadata["heading_level"] == 3
+
+        assert chunks[4].metadata["heading_path"] == "Guide > Usage"
+        assert chunks[4].metadata["heading_level"] == 2
+
+    def test_hashes_inside_fenced_code_blocks_do_not_split_or_corrupt_headings(self) -> None:
+        content = (
+            "# Real Heading\n\n"
+            "Before code.\n\n"
+            "```python\n"
+            "# Not a markdown heading\n"
+            "## Also a comment\n"
+            "print('ok')\n"
+            "```\n\n"
+            "~~~bash\n"
+            "# Shell comment\n"
+            "echo hi\n"
+            "~~~\n\n"
+            "## Next Section\n\n"
+            "After fences.\n"
+        )
+        doc = Document(source="code.md", content=content)
+        cfg = ChunkingConfig(chunk_size=512, chunk_overlap=64)
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+        assert len(chunks) == 2
+        assert chunks[0].metadata["heading_path"] == "Real Heading"
+        assert chunks[0].metadata["heading_level"] == 1
+        assert "# Not a markdown heading" in chunks[0].content
+        assert "# Shell comment" in chunks[0].content
+        assert chunks[1].metadata["heading_path"] == "Real Heading > Next Section"
+        assert chunks[1].metadata["heading_level"] == 2
+
+    def test_unclosed_code_fence_extends_to_eof(self) -> None:
+        content = "# Title\n\n```python\n# comment inside unclosed fence\nx = 1\n"
+        doc = Document(source="unclosed.md", content=content)
+        chunks = MarkdownChunker().chunk(doc)
+
+        _assert_offset_invariant(doc, chunks)
+        assert len(chunks) == 1
+        assert chunks[0].metadata["heading_path"] == "Title"
+        assert "# comment inside unclosed fence" in chunks[0].content
+
+    def test_inline_backticks_and_hashtags_are_not_fences_or_headings(self) -> None:
+        content = "# Top\n\nUse ```inline``` and #hashtag in prose.\n"
+        doc = Document(source="inline.md", content=content)
+        chunks = MarkdownChunker().chunk(doc)
+
+        _assert_offset_invariant(doc, chunks)
+        assert len(chunks) == 1
+        assert chunks[0].metadata["heading_path"] == "Top"
+
+    def test_code_block_kept_atomic_when_section_overflows(self) -> None:
+        prose_before = "# Example\n\n" + ("word " * 14).strip()
+        code_block = "```python\ndef add(a, b):\n    return a + b\n```"
+        prose_after = "After code paragraph."
+        content = f"{prose_before}\n\n{code_block}\n\n{prose_after}\n"
+        doc = Document(source="atomic.md", content=content)
+        cfg = ChunkingConfig(chunk_size=100, chunk_overlap=10)
+
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+        assert all(len(c.content) <= cfg.chunk_size for c in chunks)
+        assert any(code_block in c.content for c in chunks)
+        assert all(c.metadata["heading_path"] == "Example" for c in chunks)
+
+    def test_oversized_code_block_delegates_to_recursive_chunker(self) -> None:
+        code_lines = "\n".join(f"line_{i:02d} = {i} * 10" for i in range(25))
+        content = f"# Big Code\n\n```python\n{code_lines}\n```\n"
+        doc = Document(source="bigcode.md", content=content)
+        cfg = ChunkingConfig(chunk_size=100, chunk_overlap=20)
+
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+        assert len(chunks) > 2
+        assert all(len(c.content) <= cfg.chunk_size for c in chunks)
+        assert all(c.metadata["heading_path"] == "Big Code" for c in chunks)
+        assert all(c.metadata["heading_level"] == 1 for c in chunks)
+
+    def test_oversized_prose_section_delegates_with_overlap(self) -> None:
+        body = "\n\n".join(f"Paragraph {i}: " + ("text " * 12).strip() for i in range(6))
+        content = f"# Long Section\n\n{body}\n"
+        doc = Document(source="long.md", content=content)
+        cfg = ChunkingConfig(chunk_size=120, chunk_overlap=30)
+
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+        assert len(chunks) > 2
+        assert all(len(c.content) <= cfg.chunk_size for c in chunks)
+        assert all(c.metadata["heading_path"] == "Long Section" for c in chunks)
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_exact_offsets_preserved_on_lf_and_crlf(self, newline: str) -> None:
+        content = newline.join(
+            [
+                "# First",
+                "",
+                "Alpha line one.",
+                "",
+                "```python",
+                "# comment",
+                "x = 42",
+                "```",
+                "",
+                "## Second",
+                "",
+                "Beta line two.",
+                "",
+            ]
+        )
+        doc = Document(source="line_endings.md", content=content)
+        cfg = ChunkingConfig(chunk_size=80, chunk_overlap=10)
+        chunks = MarkdownChunker().chunk(doc, config=cfg)
+
+        assert len(chunks) >= 2
+        _assert_offset_invariant(doc, chunks)
+        _assert_sequential_index(chunks)
+
+    def test_empty_heading_and_whitespace_only_document(self) -> None:
+        ws_doc = Document(source="empty.md", content="   \r\n\t\n  ")
+        assert MarkdownChunker().chunk(ws_doc) == []
+
+        bare = Document(source="bare.md", content="##\n\nBody under bare heading.")
+        chunks = MarkdownChunker().chunk(bare)
+        _assert_offset_invariant(bare, chunks)
+        assert len(chunks) == 1
+        assert chunks[0].metadata["heading_level"] == 2
+        assert "heading_path" not in chunks[0].metadata
+
+    def test_source_metadata_not_clobbered_and_invalid_config_rejected(self) -> None:
+        doc = Document(
+            source="real/doc.md",
+            content="# Title\n\nBody",
+            metadata={"source": "ATTACKER"},
+        )
+        chunks = MarkdownChunker().chunk(doc)
+        assert chunks[0].metadata["source"] == "real/doc.md"
+
+        with pytest.raises(ChunkingError, match="ChunkingConfig"):
+            MarkdownChunker().chunk(doc, config="bad")
+
+
+class TestAutoChunker:
+    def test_conforms_to_chunker_protocol(self) -> None:
+        assert isinstance(AutoChunker(), ChunkerProtocol)
+
+    @pytest.mark.parametrize("ext", [".md", ".markdown", ".MD"])
+    def test_routes_markdown_extensions_to_markdown_chunker(self, ext: str) -> None:
+        doc = Document(
+            source=f"doc{ext}",
+            content="# Heading\n\nBody text.",
+            metadata={"file_extension": ext},
+        )
+        chunks = AutoChunker().chunk(doc)
+        _assert_offset_invariant(doc, chunks)
+        assert len(chunks) == 1
+        assert chunks[0].metadata["heading_path"] == "Heading"
+        assert chunks[0].metadata["heading_level"] == 1
+
+    @pytest.mark.parametrize("meta", [{"file_extension": ".txt"}, {"file_extension": ".pdf"}, {}])
+    def test_routes_non_markdown_to_recursive_chunker(self, meta: dict[str, str]) -> None:
+        doc = Document(
+            source="notes.txt",
+            content="# Not Split As Markdown\n\nBody text.",
+            metadata=meta,
+        )
+        chunks = AutoChunker().chunk(doc)
+        _assert_offset_invariant(doc, chunks)
+        assert len(chunks) == 1
+        assert "heading_path" not in chunks[0].metadata
+        assert "heading_level" not in chunks[0].metadata
