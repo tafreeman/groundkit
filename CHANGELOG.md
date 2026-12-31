@@ -17,6 +17,9 @@ it scored.
   `html` extras are installed. If you already have an extra installed, the next
   ingest of a folder picks up files of that type which earlier runs ignored.
   Without the extra, a folder ingest skips them and logs a warning.
+- `grk collections` lists the collections in an index folder. `grk status` shows one
+  collection's counts and embedding model, and `--documents` lists the document ids
+  that `grk delete --document-id` takes.
 - The MCP server now also serves protocol revision 2026-07-28, the current one, over
   stdio and streamable HTTP. Clients that open with the `initialize` handshake
   (revisions 2024-11-05 to 2025-11-25) keep working
