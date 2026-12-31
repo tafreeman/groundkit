@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -30,7 +31,7 @@ from groundkit.evals.schema import (
     StageName,
     StageResult,
 )
-from groundkit.index.metadata import SQLiteMetadataStore
+from groundkit.index.metadata import SCHEMA_VERSION, SQLiteMetadataStore
 from groundkit.providers import embeddings as embeddings_module
 from groundkit.providers.protocols import ChatProtocol, EmbeddingProtocol
 from groundkit.retrieval.search import MAX_TOP_K
@@ -2657,3 +2658,219 @@ def test_search_and_answer_rerank_missing_extra_fails_closed(
     assert captured.out == ""
     assert "error:" in captured.err
     assert "groundkit[rerank]" in captured.err
+
+
+# -- grk collections & grk status -------------------------------------------
+
+
+def test_collections_missing_index_dir_returns_empty_and_creates_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "missing-idx"
+    assert main(["collections", "--index-dir", str(idx)]) == 0
+    assert capsys.readouterr().out.strip() == "no collections"
+    assert not idx.exists()
+
+    assert main(["collections", "--index-dir", str(idx), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"collections": []}
+    assert not idx.exists()
+
+
+def test_collections_empty_index_dir(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    idx = tmp_path / "empty-idx"
+    idx.mkdir()
+
+    assert main(["collections", "--index-dir", str(idx)]) == 0
+    assert capsys.readouterr().out.strip() == "no collections"
+    assert _tree(idx) == []
+
+    assert main(["collections", "--index-dir", str(idx), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"collections": []}
+    assert _tree(idx) == []
+
+
+def test_collections_multi_collection_sorted_and_write_free(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "idx"
+    assert main(["ingest", str(corpus), "--index-dir", str(idx), "--collection", "zeta"]) == 0
+    assert main(["ingest", str(corpus), "--index-dir", str(idx), "--collection", "alpha"]) == 0
+    capsys.readouterr()
+    before = _tree(idx)
+
+    assert main(["collections", "--index-dir", str(idx)]) == 0
+    assert capsys.readouterr().out.splitlines() == ["alpha", "zeta"]
+    assert _tree(idx) == before
+
+    assert main(["collections", "--index-dir", str(idx), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"collections": ["alpha", "zeta"]}
+    assert _tree(idx) == before
+
+
+def test_collections_skips_escaping_symlink_and_foreign_sqlite(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "idx"
+    assert main(["ingest", str(corpus), "--index-dir", str(idx), "--collection", "real"]) == 0
+    capsys.readouterr()
+
+    # Foreign SQLite database inside index_dir.
+    foreign = idx / "foreign.sqlite3"
+    conn = sqlite3.connect(str(foreign))
+    try:
+        conn.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Symlink pointing to a valid groundkit store outside index_dir.
+    outside_idx = tmp_path / "outside"
+    assert (
+        main(["ingest", str(corpus), "--index-dir", str(outside_idx), "--collection", "escaped"])
+        == 0
+    )
+    capsys.readouterr()
+    (idx / "escaped.sqlite3").symlink_to(outside_idx / "escaped.sqlite3")
+
+    before = _tree(idx)
+    assert main(["collections", "--index-dir", str(idx), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"collections": ["real"]}
+    assert _tree(idx) == before
+
+
+def test_status_bm25_text_and_json_without_and_with_documents(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "idx"
+    assert main(["ingest", str(corpus), "--index-dir", str(idx)]) == 0
+    capsys.readouterr()
+
+    # Text output without --documents
+    assert main(["status", "--index-dir", str(idx)]) == 0
+    out = capsys.readouterr().out
+    assert "collection: default" in out
+    assert "documents: 2" in out
+    assert "chunks: 2" in out
+    assert "embedding: none (bm25 only)" in out
+    assert f"schema_version: {SCHEMA_VERSION}" in out
+    assert "indexed documents:" not in out
+
+    # JSON output without --documents
+    assert main(["status", "--index-dir", str(idx), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["collection"] == "default"
+    assert payload["document_count"] == 2
+    assert payload["chunk_count"] == 2
+    assert payload["embedding"] is None
+    assert isinstance(payload["generation"], int)
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert "documents" not in payload
+
+    # Text output with --documents
+    assert main(["status", "--index-dir", str(idx), "--documents"]) == 0
+    out_docs = capsys.readouterr().out
+    assert "indexed documents:" in out_docs
+    assert "notes.md" in out_docs
+    assert "other.txt" in out_docs
+
+    # JSON output with --documents
+    assert main(["status", "--index-dir", str(idx), "--documents", "--json"]) == 0
+    payload_docs = json.loads(capsys.readouterr().out)
+    assert len(payload_docs["documents"]) == 2
+    sources = [doc["source"] for doc in payload_docs["documents"]]
+    assert sources[0].endswith("notes.md")
+    assert sources[1].endswith("other.txt")
+    assert all(doc["document_id"] for doc in payload_docs["documents"])
+
+
+def test_status_dense_collection_reports_embedding_manifest(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "idx"
+    assert (
+        main(
+            [
+                "ingest",
+                str(corpus),
+                "--index-dir",
+                str(idx),
+                "--collection",
+                "densecol",
+                "--dense",
+                "--embed-provider",
+                "inmemory",
+                "--embed-dimensions",
+                "16",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert main(["status", "--index-dir", str(idx), "--collection", "densecol"]) == 0
+    out = capsys.readouterr().out
+    assert "collection: densecol" in out
+    assert "embedding: provider=inmemory" in out
+    assert "dimensions=16" in out
+
+    assert main(["status", "--index-dir", str(idx), "--collection", "densecol", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["collection"] == "densecol"
+    assert payload["document_count"] == 2
+    assert payload["embedding"] is not None
+    assert payload["embedding"]["provider"] == "inmemory"
+    assert payload["embedding"]["dimensions"] == 16
+    assert payload["embedding"]["created_at"]
+
+
+def test_status_empty_collection_with_documents(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idx = tmp_path / "idx"
+    asyncio.run(_create_empty_collection(idx, "empty"))
+
+    assert main(["status", "--index-dir", str(idx), "--collection", "empty", "--documents"]) == 0
+    out = capsys.readouterr().out
+    assert "documents: 0" in out
+    assert "chunks: 0" in out
+    assert "indexed documents: none" in out
+
+    assert (
+        main(["status", "--index-dir", str(idx), "--collection", "empty", "--documents", "--json"])
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["document_count"] == 0
+    assert payload["chunk_count"] == 0
+    assert payload["documents"] == []
+
+
+def test_status_missing_collection_and_case_alias_fail_closed(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Missing index dir creates nothing.
+    missing_idx = tmp_path / "absent"
+    assert main(["status", "--index-dir", str(missing_idx), "--collection", "nope"]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "'nope'" in err
+    assert not missing_idx.exists()
+
+    # Missing collection in existing index dir leaves filesystem untouched.
+    idx = tmp_path / "idx"
+    assert main(["ingest", str(corpus), "--index-dir", str(idx), "--collection", "Alpha"]) == 0
+    capsys.readouterr()
+    before = _tree(idx)
+
+    assert main(["status", "--index-dir", str(idx), "--collection", "other"]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "'other'" in err
+    assert _tree(idx) == before
+
+    # Case-only alias fails closed with ConfigurationError and leaves filesystem untouched.
+    assert main(["status", "--index-dir", str(idx), "--collection", "alpha"]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "letter case" in err
+    assert _tree(idx) == before

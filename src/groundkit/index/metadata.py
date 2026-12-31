@@ -38,7 +38,7 @@ from typing import Any, Final, Literal, TypeVar
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
 from groundkit.index.protocols import DocumentRecord, DocumentReplacement
-from groundkit.utils.path_safety import ensure_within_base
+from groundkit.utils.path_safety import ensure_within_base, is_within_base
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +259,43 @@ def is_groundkit_store(db_path: Path) -> bool:
     finally:
         conn.close()
     return not tables or _LEGACY_MARKER_TABLES.issubset(tables)
+
+
+def list_collections(
+    index_dir: Path,
+    *,
+    store_probe: Callable[[Path], bool] | None = None,
+) -> list[str]:
+    """Return sorted names of groundkit collections in ``index_dir`` without writing.
+
+    Scans ``*.sqlite3`` files in ``index_dir``, skipping any entry that resolves
+    outside ``index_dir`` (via :func:`~groundkit.utils.path_safety.is_within_base`)
+    or fails :func:`is_groundkit_store` (or ``store_probe`` when overridden).
+    A missing or non-directory ``index_dir`` returns ``[]`` without creating any
+    directory or SQLite sidecar files.
+
+    Args:
+        index_dir: Directory containing collection SQLite files.
+        store_probe: Optional replacement for :func:`is_groundkit_store` used
+            to test whether a candidate file is a groundkit store.
+
+    Returns:
+        Sorted list of valid collection names.
+    """
+    if not index_dir.is_dir():
+        return []
+
+    probe = is_groundkit_store if store_probe is None else store_probe
+    names: list[str] = []
+    for path in sorted(index_dir.glob("*.sqlite3")):
+        if not is_within_base(str(path), index_dir):
+            logger.debug("Skipping %s: resolves outside the index directory", path.name)
+            continue
+        if not probe(path):
+            logger.debug("Skipping %s: not a groundkit collection", path.name)
+            continue
+        names.append(path.stem)
+    return names
 
 
 class SQLiteMetadataStore:
