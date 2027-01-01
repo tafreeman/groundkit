@@ -13,6 +13,11 @@ it scored.
 
 ### Added
 
+- `grk ingest` takes `--chunk-size`, `--chunk-overlap` and `--chunk-strategy`.
+  `markdown` splits at headings, keeps code blocks whole when they fit, and stores the
+  heading path with each chunk. `auto` does that for `.md` and `.markdown` files only.
+  The default is still `recursive`, so existing collections are not re-indexed.
+  Changing a flag re-indexes the files you ingest next.
 - `grk ingest` reads local `.pdf`, `.html` and `.htm` files when the `pdf` and
   `html` extras are installed. If you already have an extra installed, the next
   ingest of a folder picks up files of that type which earlier runs ignored.

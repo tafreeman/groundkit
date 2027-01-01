@@ -41,8 +41,7 @@ _MIN_HARD_SPLIT_STEP: int = 1
 #: File extensions routed to :class:`MarkdownChunker` by :class:`AutoChunker`.
 MARKDOWN_EXTENSIONS: Final[tuple[str, ...]] = (".md", ".markdown")
 
-_ATX_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
-_ATX_CLOSING_HASHES_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+#+[ \t]*$")
+_ATX_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _BACKTICK_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(`{3,})[^`]*$")
 _TILDE_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(~{3,}).*$")
 
@@ -406,14 +405,18 @@ def _is_fence_close(line: str, fence_char: str, min_len: int) -> bool:
 
 def _match_atx_heading(line: str) -> tuple[int, str] | None:
     """Return ``(level, title)`` if *line* is an ATX heading (``#``..``######``)."""
-    match = _ATX_HEADING_RE.match(line)
+    # Trailing blanks come off here, not in the pattern, which would backtrack over them.
+    match = _ATX_HEADING_RE.match(line.rstrip(" \t"))
     if match is None:
         return None
     level = len(match.group(1))
     raw_title = match.group(2) or ""
     if not raw_title or all(ch == "#" for ch in raw_title):
         return (level, "")
-    title = _ATX_CLOSING_HASHES_RE.sub("", raw_title).strip(" \t")
+    title = raw_title.strip(" \t")
+    without_hashes = title.rstrip("#")
+    if without_hashes.endswith((" ", "\t")):
+        title = without_hashes.rstrip(" \t")
     return (level, title)
 
 
