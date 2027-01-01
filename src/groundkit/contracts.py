@@ -253,6 +253,55 @@ class Chunk(BaseModel):
             )
         return self
 
+    @classmethod
+    def _from_persisted(
+        cls,
+        *,
+        chunk_id: str,
+        document_id: str,
+        chunk_index: int,
+        content: str,
+        start_offset: int,
+        end_offset: int,
+        metadata: dict[str, Any],
+    ) -> Chunk:
+        """Fast-path constructor for rows freshly decoded from persistence.
+
+        Validates scalar types, offset invariants, and that ``metadata`` is a
+        ``dict``, then builds the frozen model via :meth:`model_construct`.
+        Callers must pass a newly allocated, strictly parsed JSON dict (with
+        non-finite tokens rejected during decoding) and must not retain any
+        reference to it, preserving the isolation guarantee enforced by
+        :meth:`_isolate_metadata` on the public constructor.
+        """
+        if not isinstance(chunk_id, str):
+            raise ValueError(f"chunk_id must be a str, got {type(chunk_id).__name__}")
+        if not isinstance(document_id, str):
+            raise ValueError(f"document_id must be a str, got {type(document_id).__name__}")
+        if isinstance(chunk_index, bool) or not isinstance(chunk_index, int) or chunk_index < 0:
+            raise ValueError(f"chunk_index must be a non-negative int, got {chunk_index!r}")
+        if not isinstance(content, str) or not content:
+            raise ValueError("content must be a non-empty str")
+        if isinstance(start_offset, bool) or not isinstance(start_offset, int) or start_offset < 0:
+            raise ValueError(f"start_offset must be a non-negative int, got {start_offset!r}")
+        if isinstance(end_offset, bool) or not isinstance(end_offset, int):
+            raise ValueError(f"end_offset must be an int, got {end_offset!r}")
+        _validate_offset_order(start_offset, end_offset)
+        span = end_offset - start_offset
+        if span != len(content):
+            raise ValueError(f"offset span ({span}) does not match content length ({len(content)})")
+        if not isinstance(metadata, dict):
+            raise ValueError(f"metadata must be a dict, got {type(metadata).__name__}")
+        return cls.model_construct(
+            chunk_id=chunk_id,
+            document_id=document_id,
+            chunk_index=chunk_index,
+            content=content,
+            start_offset=start_offset,
+            end_offset=end_offset,
+            metadata=metadata,
+        )
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def content_hash(self) -> str:
