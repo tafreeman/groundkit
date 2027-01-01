@@ -49,7 +49,7 @@ from groundkit.index.protocols import (
     MetadataStoreProtocol,
     VectorStoreProtocol,
 )
-from groundkit.ingestion.chunking import RecursiveChunker
+from groundkit.ingestion.chunking import AutoChunker, MarkdownChunker, RecursiveChunker
 from groundkit.ingestion.loaders import CompositeLoader, FileLoader, HtmlLoader, PdfLoader
 from groundkit.ingestion.protocols import ChunkerProtocol, LoaderProtocol
 from groundkit.ingestion.url_loader import UrlLoader
@@ -564,6 +564,12 @@ class TestLoaderProtocolConformance:
 class TestChunkerProtocolConformance:
     def test_recursive_chunker_matches_chunker_protocol(self) -> None:
         assert_signature_parity(ChunkerProtocol, RecursiveChunker)
+
+    def test_markdown_chunker_matches_chunker_protocol(self) -> None:
+        assert_signature_parity(ChunkerProtocol, MarkdownChunker)
+
+    def test_auto_chunker_matches_chunker_protocol(self) -> None:
+        assert_signature_parity(ChunkerProtocol, AutoChunker)
 
 
 # ── EmbeddingProtocol <- InMemoryEmbedder, OllamaEmbedder, OpenAICompatibleEmbedder ──

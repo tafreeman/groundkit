@@ -51,6 +51,43 @@ class ChunkingConfig(BaseModel):
         return self
 
 
+def resolve_chunking_config(
+    *,
+    chunk_size: int | None,
+    chunk_overlap: int | None,
+    separators: list[str] | None = None,
+) -> ChunkingConfig:
+    """Build a :class:`ChunkingConfig`, defaulting any ``None`` field.
+
+    Follows the same boundary-translation shape as
+    :func:`resolve_embedding_config` and :func:`resolve_chat_config`:
+    defaults come from a fresh :class:`ChunkingConfig` (single source of
+    truth), and Pydantic ``ValidationError`` is translated into
+    :class:`~groundkit.errors.ConfigurationError` so CLI callers fail closed
+    with a one-line ``error:`` message instead of a raw traceback.
+
+    Raises:
+        ConfigurationError: A supplied value violates a
+            :class:`ChunkingConfig` invariant (for example ``chunk_size <= 0``,
+            ``chunk_overlap < 0``, or ``chunk_overlap >= chunk_size``).
+    """
+    defaults = ChunkingConfig()
+    try:
+        return ChunkingConfig(
+            chunk_size=chunk_size if chunk_size is not None else defaults.chunk_size,
+            chunk_overlap=chunk_overlap if chunk_overlap is not None else defaults.chunk_overlap,
+            separators=separators if separators is not None else defaults.separators,
+        )
+    except ValidationError as exc:
+        details = "; ".join(
+            f"{loc}: {error['msg']}"
+            if (loc := ".".join(str(part) for part in error["loc"]))
+            else error["msg"]
+            for error in exc.errors()
+        )
+        raise ConfigurationError(f"invalid chunking configuration ({details})") from exc
+
+
 class EmbeddingConfig(BaseModel):
     """Configuration for embedding generation. Local-first: Ollama by default.
 
