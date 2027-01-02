@@ -27,13 +27,14 @@ Both implementations close two ported ARP defects (ADR-0001):
   semantics (flat equality pairs and Chroma-compatible field/logical
   operators).
 - **Hazard 5 — unescaped delete predicate.** LanceDB deletes through a SQL
-  expression string built by the caller. ADR-0004 decision 6: a document ID
+  expression string built by the caller. ADR-0004 decision 6: every document ID
   is validated against a strict identifier pattern (:func:`_validate_document_id`,
   mirroring ``index/metadata.py``'s ``validate_collection_name`` in spirit) before
   it can reach :func:`_build_delete_predicate` — the single function that
-  builds that string. Escaping is defence in depth, applied after
-  validation, never the primary defence. Verified live against this repo's
-  pinned LanceDB 0.37.1: ``t.delete("document_id = 'nope\\' OR \\'1\\'=\\'1'")``
+  builds both single-ID and batch delete predicate strings. Escaping is defence
+  in depth, applied after validation, never the primary defence. Verified live
+  against this repo's pinned LanceDB 0.37.1:
+  ``t.delete("document_id = 'nope\\' OR \\'1\\'=\\'1'")``
   wipes every row in the table; the regression test in ``tests/test_dense.py``
   asserts that input cannot reach a predicate at all.
 
@@ -98,7 +99,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any, Final
@@ -305,36 +306,28 @@ def _validate_document_id(document_id: str) -> None:
         )
 
 
-def _build_delete_predicate(document_id: str) -> str:
-    """Build a LanceDB delete predicate for ``document_id`` — the ONE place this happens.
+def _build_delete_predicate(document_ids: Sequence[str]) -> str:
+    """Build a LanceDB delete predicate for ``document_ids`` — the ONE place this happens.
 
     Validation (:func:`_validate_document_id`) is the primary defence:
-    called first, so a hostile ID never reaches the f-string below at all.
-    The subsequent quote-doubling is defence in depth only, per ADR-0004's
+    called first for every ID, so a hostile ID never reaches the SQL
+    expression below at all. IDs are deduplicated in input order. The
+    subsequent quote-doubling is defence in depth only, per ADR-0004's
     explicit rejection of "escape rather than validate" as the primary
     strategy — it is a no-op given the validated character set, which
     already excludes ``'``, but keeps this function safe even if the
     validation pattern is ever loosened without re-reading this docstring.
 
     Args:
-        document_id: The document ID to delete.
+        document_ids: Non-empty sequence of document IDs to delete.
 
     Returns:
-        A SQL-expression predicate string, e.g. ``"document_id = 'abc123'"``.
+        A SQL-expression predicate string, e.g. ``"document_id = 'abc123'"``
+        for a single unique ID or ``"document_id IN ('a', 'b')"`` for
+        multiple unique IDs.
 
     Raises:
         StorageError: Via :func:`_validate_document_id`.
-    """
-    _validate_document_id(document_id)
-    escaped = document_id.replace("'", "''")
-    return f"document_id = '{escaped}'"
-
-
-def _build_delete_many_predicate(document_ids: list[str]) -> str:
-    """Build a LanceDB delete predicate for multiple ``document_ids``.
-
-    Every ID is validated via :func:`_validate_document_id` before reaching
-    the SQL expression, deduplicated in input order.
     """
     unique_ids: list[str] = []
     seen: set[str] = set()
@@ -343,10 +336,10 @@ def _build_delete_many_predicate(document_ids: list[str]) -> str:
         if doc_id not in seen:
             seen.add(doc_id)
             unique_ids.append(doc_id)
-    if len(unique_ids) == 1:
-        escaped = unique_ids[0].replace("'", "''")
-        return f"document_id = '{escaped}'"
-    literals = ", ".join(f"'{doc_id.replace(chr(39), chr(39) * 2)}'" for doc_id in unique_ids)
+    escaped_ids = [doc_id.replace("'", "''") for doc_id in unique_ids]
+    if len(escaped_ids) == 1:
+        return f"document_id = '{escaped_ids[0]}'"
+    literals = ", ".join(f"'{escaped}'" for escaped in escaped_ids)
     return f"document_id IN ({literals})"
 
 
@@ -472,38 +465,8 @@ class InMemoryVectorStore:
         ranked = _sort_by_score(scored)
         return ranked[:top_k]
 
-    async def delete(self, document_id: str) -> int:
-        """Delete all vectors for ``document_id``.
-
-        Args:
-            document_id: The document whose chunks should be removed.
-
-        Returns:
-            The number of vectors actually removed (counted, not assumed).
-
-        Raises:
-            StorageError: ``document_id`` fails :func:`_validate_document_id`.
-        """
-        _validate_document_id(document_id)
-        kept_chunks: list[Chunk] = []
-        kept_vectors: list[list[float]] = []
-        removed = 0
-        for chunk, vector in zip(self._chunks, self._vectors, strict=True):
-            if chunk.document_id == document_id:
-                removed += 1
-            else:
-                kept_chunks.append(chunk)
-                kept_vectors.append(vector)
-        self._chunks = kept_chunks
-        self._vectors = kept_vectors
-        return removed
-
-    async def delete_many(self, document_ids: list[str]) -> int:
-        """Delete all vectors for every id in ``document_ids`` in one pass.
-
-        Raises:
-            StorageError: Any ID fails :func:`_validate_document_id`.
-        """
+    def _delete_ids(self, document_ids: Sequence[str]) -> int:
+        """Validate ``document_ids`` and remove all matching chunks in one pass."""
         for doc_id in document_ids:
             _validate_document_id(doc_id)
         if not document_ids:
@@ -521,6 +484,28 @@ class InMemoryVectorStore:
         self._chunks = kept_chunks
         self._vectors = kept_vectors
         return removed
+
+    async def delete(self, document_id: str) -> int:
+        """Delete all vectors for ``document_id``.
+
+        Args:
+            document_id: The document whose chunks should be removed.
+
+        Returns:
+            The number of vectors actually removed (counted, not assumed).
+
+        Raises:
+            StorageError: ``document_id`` fails :func:`_validate_document_id`.
+        """
+        return self._delete_ids((document_id,))
+
+    async def delete_many(self, document_ids: list[str]) -> int:
+        """Delete all vectors for every id in ``document_ids`` in one pass.
+
+        Raises:
+            StorageError: Any ID fails :func:`_validate_document_id`.
+        """
+        return self._delete_ids(document_ids)
 
 
 def _import_lancedb() -> tuple[Any, Any]:
@@ -955,6 +940,19 @@ class LanceDBVectorStore:
             for row, parsed_metadata, score, _, _ in candidates[:top_k]
         ]
 
+    async def _delete_ids(self, document_ids: Sequence[str]) -> int:
+        """Delete all vectors matching ``document_ids`` via :func:`_build_delete_predicate`."""
+        if not document_ids:
+            return 0
+        predicate = _build_delete_predicate(document_ids)
+        async with self._lock:
+            if self._table is None:
+                return 0
+            before = await asyncio.to_thread(self._table.count_rows)
+            await asyncio.to_thread(self._table.delete, predicate)
+            after = await asyncio.to_thread(self._table.count_rows)
+        return int(before) - int(after)
+
     async def delete(self, document_id: str) -> int:
         """Delete all vectors for ``document_id``.
 
@@ -973,31 +971,17 @@ class LanceDBVectorStore:
                 (ADR-0004 decision 6 — validated before it can reach
                 :func:`_build_delete_predicate`).
         """
-        predicate = _build_delete_predicate(document_id)
-        async with self._lock:
-            if self._table is None:
-                return 0
-            before = await asyncio.to_thread(self._table.count_rows)
-            await asyncio.to_thread(self._table.delete, predicate)
-            after = await asyncio.to_thread(self._table.count_rows)
-        return int(before) - int(after)
+        return await self._delete_ids((document_id,))
 
     async def delete_many(self, document_ids: list[str]) -> int:
         """Delete all vectors for every id in ``document_ids`` in one table delete.
 
         Raises:
-            StorageError: Any ID fails :func:`_validate_document_id`.
+            StorageError: Any ID fails :func:`_validate_document_id`
+                (ADR-0004 decision 6 — validated before it can reach
+                :func:`_build_delete_predicate`).
         """
-        if not document_ids:
-            return 0
-        predicate = _build_delete_many_predicate(document_ids)
-        async with self._lock:
-            if self._table is None:
-                return 0
-            before = await asyncio.to_thread(self._table.count_rows)
-            await asyncio.to_thread(self._table.delete, predicate)
-            after = await asyncio.to_thread(self._table.count_rows)
-        return int(before) - int(after)
+        return await self._delete_ids(document_ids)
 
 
 async def verify_dense_side_present(
