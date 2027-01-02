@@ -2143,3 +2143,107 @@ def test_get_document_hashes_works_on_legacy_pre_v3_schema(tmp_path: Path) -> No
             await store.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": -Infinity}',
+        '{"nested": [1, {"bad": NaN}]}',
+    ],
+)
+def test_get_chunks_and_get_chunk_reject_persisted_non_finite_json(
+    tmp_path: Path, raw_json: str
+) -> None:
+    """Corrupted SQLite rows containing NaN/Infinity tokens are rejected during decoding."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            await store.upsert_document(source="a.md", document_id="doc-1", content_hash="h1")
+            await store.add_chunks([_make_chunk("c1", "doc-1", "hello world")], source="a.md")
+            store._conn.execute(
+                "UPDATE chunks SET metadata = ? WHERE chunk_id = ?", (raw_json, "c1")
+            )
+            store._conn.commit()
+
+            with pytest.raises(ValueError, match="non-finite JSON constant"):
+                await store.get_chunks()
+
+            with pytest.raises(ValueError, match="non-finite JSON constant"):
+                await store.get_chunk("c1")
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("raw_json", ["[]", "null", "123", '"scalar"'])
+def test_get_chunks_and_get_chunk_reject_persisted_non_object_metadata(
+    tmp_path: Path, raw_json: str
+) -> None:
+    """Corrupted SQLite rows whose metadata JSON is not an object raise ValueError."""
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            await store.upsert_document(source="a.md", document_id="doc-1", content_hash="h1")
+            await store.add_chunks([_make_chunk("c1", "doc-1", "hello world")], source="a.md")
+            store._conn.execute(
+                "UPDATE chunks SET metadata = ? WHERE chunk_id = ?", (raw_json, "c1")
+            )
+            store._conn.commit()
+
+            with pytest.raises(ValueError, match="metadata must be a dict"):
+                await store.get_chunks()
+
+            with pytest.raises(ValueError, match="metadata must be a dict"):
+                await store.get_chunk("c1")
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def test_persisted_chunks_match_public_constructor_serialization_and_isolation(
+    tmp_path: Path,
+) -> None:
+    """Chunks read from SQLite match Chunk(...) serialization, immutability, and isolation."""
+    expected = _make_chunk(
+        "c1",
+        "doc-1",
+        "hello world",
+        chunk_index=2,
+        start_offset=15,
+        metadata={"page": 3, "tags": ["a", "b"], "nested": {"k": "v"}},
+    )
+
+    async def run() -> None:
+        store = await SQLiteMetadataStore.open(tmp_path, "col")
+        try:
+            await store.upsert_document(source="a.md", document_id="doc-1", content_hash="h1")
+            await store.add_chunks([expected], source="a.md")
+
+            from_all = await store.get_chunks()
+            assert len(from_all) == 1
+            from_one = await store.get_chunk("c1")
+            assert from_one is not None
+
+            for loaded in (from_all[0], from_one):
+                assert loaded == expected
+                assert loaded.content_hash == expected.content_hash
+                assert loaded.model_dump() == expected.model_dump()
+                assert loaded.model_dump(mode="json") == expected.model_dump(mode="json")
+                assert loaded.model_dump_json() == expected.model_dump_json()
+
+            # Mutating one loaded chunk's metadata must not leak into subsequent reads.
+            from_all[0].metadata["tags"].append("MUTATED")
+            fresh = await store.get_chunk("c1")
+            assert fresh is not None
+            assert fresh.metadata["tags"] == ["a", "b"]
+        finally:
+            await store.close()
+
+    asyncio.run(run())

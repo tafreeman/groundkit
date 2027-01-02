@@ -125,6 +125,97 @@ class TestChunk:
         assert doc.content[c.start_offset : c.end_offset] == c.content
 
 
+class TestChunkFromPersisted:
+    def _build(self, **overrides: object) -> Chunk:
+        kwargs: dict[str, object] = {
+            "chunk_id": "c1",
+            "document_id": "doc1",
+            "chunk_index": 0,
+            "content": "hello world",
+            "start_offset": 10,
+            "end_offset": 21,
+            "metadata": {"page": 1, "tags": ["a", "b"]},
+        }
+        kwargs.update(overrides)
+        return Chunk._from_persisted(**kwargs)  # type: ignore[arg-type]
+
+    def test_matches_public_constructor_equality_and_serialization(self) -> None:
+        fast = self._build()
+        public = Chunk(
+            chunk_id="c1",
+            document_id="doc1",
+            chunk_index=0,
+            content="hello world",
+            start_offset=10,
+            end_offset=21,
+            metadata={"page": 1, "tags": ["a", "b"]},
+        )
+
+        assert fast == public
+        assert fast.content_hash == public.content_hash
+        assert fast.model_dump() == public.model_dump()
+        assert fast.model_dump(mode="json") == public.model_dump(mode="json")
+        assert fast.model_dump_json() == public.model_dump_json()
+
+    def test_enforces_immutability_and_content_hash_refusal(self) -> None:
+        chunk = self._build()
+        expected = hashlib.sha256(b"hello world").hexdigest()
+        assert chunk.content_hash == expected
+
+        with pytest.raises(ValidationError):
+            chunk.content = "mutated"
+
+        with pytest.raises(ValidationError):
+            chunk.content_hash = "0" * len(expected)  # type: ignore[misc]
+
+        assert chunk.content_hash == expected
+
+    @pytest.mark.parametrize("bad_metadata", [[], None, "not-a-dict", 42, ("k", "v")])
+    def test_rejects_non_dict_metadata(self, bad_metadata: object) -> None:
+        with pytest.raises(ValueError, match="metadata must be a dict"):
+            self._build(metadata=bad_metadata)
+
+    @pytest.mark.parametrize("bad_chunk_id", [123, None, ["c1"]])
+    def test_rejects_non_str_chunk_id(self, bad_chunk_id: object) -> None:
+        with pytest.raises(ValueError, match="chunk_id"):
+            self._build(chunk_id=bad_chunk_id)
+
+    @pytest.mark.parametrize("bad_document_id", [123, None, {"id": "doc1"}])
+    def test_rejects_non_str_document_id(self, bad_document_id: object) -> None:
+        with pytest.raises(ValueError, match="document_id"):
+            self._build(document_id=bad_document_id)
+
+    @pytest.mark.parametrize("bad_index", [-1, True, False, "0", 1.5, None])
+    def test_rejects_invalid_chunk_index(self, bad_index: object) -> None:
+        with pytest.raises(ValueError, match="chunk_index"):
+            self._build(chunk_index=bad_index)
+
+    @pytest.mark.parametrize("bad_content", ["", None, 123, b"bytes"])
+    def test_rejects_empty_or_non_str_content(self, bad_content: object) -> None:
+        with pytest.raises(ValueError, match="content"):
+            self._build(content=bad_content)
+
+    @pytest.mark.parametrize("bad_start", [-1, True, False, "0", 0.0, None])
+    def test_rejects_invalid_start_offset(self, bad_start: object) -> None:
+        with pytest.raises(ValueError, match="start_offset"):
+            self._build(start_offset=bad_start)
+
+    @pytest.mark.parametrize("bad_end", [True, False, "11", 11.0, None])
+    def test_rejects_invalid_end_offset_type(self, bad_end: object) -> None:
+        with pytest.raises(ValueError, match="end_offset"):
+            self._build(end_offset=bad_end)
+
+    def test_rejects_equal_or_inverted_offsets(self) -> None:
+        with pytest.raises(ValueError, match="must be greater"):
+            self._build(start_offset=10, end_offset=10)
+        with pytest.raises(ValueError, match="must be greater"):
+            self._build(start_offset=10, end_offset=5)
+
+    def test_rejects_mismatched_offset_span(self) -> None:
+        with pytest.raises(ValueError, match="offset span"):
+            self._build(content="abc", start_offset=0, end_offset=5)
+
+
 class TestRetrievalResult:
     def make(self, score: float) -> RetrievalResult:
         return RetrievalResult(

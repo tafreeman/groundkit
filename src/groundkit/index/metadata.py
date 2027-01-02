@@ -33,7 +33,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Literal, TypeVar
+from typing import Any, Final, Literal, NoReturn, TypeVar
 
 from groundkit.contracts import Chunk, CollectionManifest, EmbeddingIdentity, SourceClass
 from groundkit.errors import ConfigurationError, IndexIdentityError, StorageError
@@ -1566,21 +1566,32 @@ class SQLiteMetadataStore:
             worker.exception()
 
 
+def _reject_non_finite_json(token: str) -> NoReturn:
+    """Reject non-standard ``NaN``/``Infinity`` tokens during ``json.loads``."""
+    raise ValueError(f"non-finite JSON constant not allowed in metadata: {token!r}")
+
+
 def _row_to_chunk(row: tuple[str, str, int, str, int, int, str]) -> Chunk:
     """Reconstruct a :class:`Chunk` from a chunk-select query row.
 
     ``content_hash`` is not read back — it is a computed field derived from
     ``content`` on every :class:`Chunk` construction, never a stored input.
+
+    Decodes ``metadata_json`` in a single strict pass (rejecting non-standard
+    ``NaN``/``Infinity`` tokens via ``parse_constant``) and passes the fresh
+    dictionary directly to :meth:`Chunk._from_persisted`, avoiding the
+    redundant ``json.dumps`` and ``copy.deepcopy`` performed by the public
+    constructor while preserving metadata isolation and all invariants.
     """
     chunk_id, document_id, chunk_index, content, start_offset, end_offset, metadata_json = row
-    return Chunk(
+    return Chunk._from_persisted(
         chunk_id=chunk_id,
         document_id=document_id,
         chunk_index=chunk_index,
         content=content,
         start_offset=start_offset,
         end_offset=end_offset,
-        metadata=json.loads(metadata_json),
+        metadata=json.loads(metadata_json, parse_constant=_reject_non_finite_json),
     )
 
 
